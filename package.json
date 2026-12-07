@@ -1,0 +1,38 @@
+{
+  "name": "pi-old-school-memory",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Bitter-lesson-friendly project memory for Pi: lossless SQLite + FTS5 index over Pi session logs and git history, shared across worktrees.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "memory",
+    "sqlite",
+    "fts5",
+    "worktree",
+    "retrospective"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "bin": {
+    "pi-memory": "./bin/pi-memory.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qiaoqinyu/pi-old-school-memory.git"
+  },
+  "author": "Qiao Qinyu"
+}

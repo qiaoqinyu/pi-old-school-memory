@@ -1,0 +1,216 @@
+#!/usr/bin/env node
+/**
+ * Command-line access to the project memory for agents that are not Pi (agy,
+ * Claude Code, scripts). It opens the same database the Pi extension uses, found
+ * from the current directory, and syncs it before every command.
+ *
+ *   pi-memory <command> [options]
+ *
+ * Read results are JSON on stdout; errors go to stderr with exit code 1.
+ */
+import { parseArgs } from "node:util";
+import { openMemoryDb } from "../src/db.ts";
+import { MEMORY_DB_SCHEMA_SUMMARY } from "../src/db.ts";
+import { appendNote, isNoteKind } from "../src/notes.ts";
+import {
+  formatTimelineText,
+  getTimeline,
+  listSessions,
+  readSessionEntries,
+  runReadOnlySql,
+  searchMemory,
+} from "../src/queries.ts";
+import { syncProjectMemory } from "../src/sync.ts";
+import type { SearchScope } from "../src/types.ts";
+
+const USAGE = `pi-memory: search and write the shared project memory of Pi sessions, agent notes and git history.
+
+Usage: pi-memory <command> [options]
+
+Read
+  where                                  print the database path for this directory
+  sessions [--branch B] [--file F] [--since D] [--until D] [--limit N]
+  search <query...> [--scope S] [--session ID] [--since D] [--until D]
+                    [--active-only] [--limit N]
+                    scope: all|dialogue|thinking|tool|summary|note|git
+  read <session-id> [--entry ID] [--from N] [--to N] [--window N]
+                    [--mode window|branch] [--thinking] [--raw]
+  sql "<SELECT ...>" [--max-rows N]      read-only; run "pi-memory schema" for tables
+  schema                                 print the table layout
+  timeline [--limit N] [--no-git] [--branch B]
+
+Write
+  pin <decision|idea|deadend|note> <text...> [--agent NAME] [--files a,b]
+                                         record a note every agent can find later
+  sync [--force]                         re-index now (--force rebuilds and compacts)
+
+Dates accept ISO timestamps or YYYY-MM-DD; a date-only --until covers that day.`;
+
+function fail(message: string): never {
+  process.stderr.write(`pi-memory: ${message}\n`);
+  process.exit(1);
+}
+
+function toInt(value: string | undefined, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) fail(`--${name} expects a non-negative integer`);
+  return parsed;
+}
+
+function print(value: unknown): void {
+  process.stdout.write(JSON.stringify(value, null, 2) + "\n");
+}
+
+function main(): void {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      branch: { type: "string" },
+      file: { type: "string" },
+      since: { type: "string" },
+      until: { type: "string" },
+      limit: { type: "string" },
+      scope: { type: "string" },
+      session: { type: "string" },
+      "active-only": { type: "boolean" },
+      entry: { type: "string" },
+      from: { type: "string" },
+      to: { type: "string" },
+      window: { type: "string" },
+      mode: { type: "string" },
+      thinking: { type: "boolean" },
+      raw: { type: "boolean" },
+      "max-rows": { type: "string" },
+      "no-git": { type: "boolean" },
+      agent: { type: "string" },
+      files: { type: "string" },
+      force: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+
+  const [command, ...args] = positionals;
+  if (!command || values.help || command === "help") {
+    process.stdout.write(USAGE + "\n");
+    return;
+  }
+  if (command === "schema") {
+    process.stdout.write(MEMORY_DB_SCHEMA_SUMMARY + "\n");
+    return;
+  }
+
+  const { location, stats } = syncProjectMemory({
+    cwd: process.cwd(),
+    force: command === "sync" && values.force === true,
+  });
+
+  if (command === "where") {
+    print({ dbPath: location.dbPath, isGitRepo: location.isGitRepo, gitBranch: location.gitBranch });
+    return;
+  }
+  if (command === "sync") {
+    print(stats);
+    return;
+  }
+  if (command === "sql") {
+    const sql = args.join(" ").trim();
+    if (!sql) fail('sql needs a query, e.g. pi-memory sql "SELECT kind, COUNT(*) FROM milestones GROUP BY kind"');
+    print(runReadOnlySql(location.dbPath, sql, toInt(values["max-rows"], "max-rows") ?? 100));
+    return;
+  }
+  if (command === "pin") {
+    const [kind, ...words] = args;
+    if (!kind || !isNoteKind(kind)) fail("pin needs a kind: decision, idea, deadend or note");
+    const text = words.join(" ").trim();
+    if (!text) fail("pin needs the note text");
+    const note = appendNote(location.dbPath, {
+      kind,
+      text,
+      agent: values.agent?.trim() || process.env.PI_MEMORY_AGENT || "agent",
+      gitBranch: location.gitBranch,
+      cwd: location.cwd,
+      files: values.files ? values.files.split(",").map((f) => f.trim()).filter(Boolean) : [],
+    });
+    // Index it now so the next search, from any agent, finds it.
+    syncProjectMemory({ cwd: process.cwd() }, location);
+    print({ pinned: true, id: note.id, kind: note.kind, agent: note.agent, timestamp: note.timestamp });
+    return;
+  }
+
+  const db = openMemoryDb(location.dbPath);
+  try {
+    switch (command) {
+      case "sessions":
+        print(
+          listSessions(db, {
+            branch: values.branch,
+            file: values.file,
+            since: values.since,
+            until: values.until,
+            limit: toInt(values.limit, "limit"),
+          }),
+        );
+        return;
+      case "search": {
+        const query = args.join(" ").trim();
+        if (!query) fail("search needs a query");
+        print(
+          searchMemory(db, {
+            query,
+            scope: values.scope as SearchScope | undefined,
+            sessionId: values.session,
+            since: values.since,
+            until: values.until,
+            includeAbandonedBranches: values["active-only"] !== true,
+            limit: toInt(values.limit, "limit"),
+          }),
+        );
+        return;
+      }
+      case "read": {
+        const [sessionId] = args;
+        if (!sessionId) fail("read needs a session id (from `pi-memory sessions` or `search`)");
+        const mode = values.mode;
+        if (mode !== undefined && mode !== "window" && mode !== "branch") {
+          fail("--mode expects window or branch");
+        }
+        print(
+          readSessionEntries(db, {
+            sessionId,
+            entryId: values.entry,
+            fromSeq: toInt(values.from, "from"),
+            toSeq: toInt(values.to, "to"),
+            window: toInt(values.window, "window"),
+            mode,
+            includeThinking: values.thinking === true,
+            includeRawToolOutput: values.raw === true,
+          }),
+        );
+        return;
+      }
+      case "timeline":
+        process.stdout.write(
+          formatTimelineText(
+            location,
+            getTimeline(db, {
+              limit: toInt(values.limit, "limit"),
+              includeGit: values["no-git"] !== true,
+              branch: values.branch,
+            }),
+          ) + "\n",
+        );
+        return;
+      default:
+        fail(`unknown command "${command}". Run pi-memory --help.`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+try {
+  main();
+} catch (error) {
+  fail(error instanceof Error ? error.message : String(error));
+}

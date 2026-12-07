@@ -1,0 +1,948 @@
+import type { DatabaseSync } from "node:sqlite";
+import { openReadOnlyMemoryDb, runInTransaction } from "./db.ts";
+import type { MilestoneKind, NoteKind, ProjectLocation, SearchScope } from "./types.ts";
+
+export interface ListSessionsOptions {
+  branch?: string;
+  since?: string;
+  until?: string;
+  file?: string;
+  limit?: number;
+}
+
+export interface SessionListItem {
+  sessionId: string;
+  cwd: string;
+  gitBranch: string | null;
+  sessionName: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  turnCount: number;
+  entryCount: number;
+  branchCount: number;
+  firstUserMsg: string | null;
+  touchedFiles: string[];
+  milestoneCount: number;
+}
+
+export function listSessions(
+  db: DatabaseSync,
+  options: ListSessionsOptions = {},
+): SessionListItem[] {
+  const where: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (options.branch) {
+    where.push("s.git_branch LIKE ?");
+    params.push(`%${options.branch}%`);
+  }
+  if (options.since) {
+    where.push("COALESCE(s.ended_at, s.started_at) >= ?");
+    params.push(options.since);
+  }
+  if (options.until) {
+    where.push("COALESCE(s.started_at, s.ended_at) <= ?");
+    params.push(upperBound(options.until));
+  }
+  if (options.file) {
+    where.push("s.touched_files_json LIKE ?");
+    params.push(`%${options.file}%`);
+  }
+
+  const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
+  const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+
+  const rows = db
+    .prepare(
+      `SELECT
+         s.session_id, s.cwd, s.git_branch, s.session_name,
+         s.started_at, s.ended_at, s.turn_count, s.entry_count,
+         s.branch_count, s.first_user_msg, s.touched_files_json,
+         (SELECT COUNT(*) FROM milestones m WHERE m.session_id = s.session_id) AS milestone_count
+       FROM sessions s
+       ${whereSql}
+       ORDER BY COALESCE(s.ended_at, s.started_at) DESC
+       LIMIT ?`,
+    )
+    .all(...params, limit) as Array<{
+    session_id: string;
+    cwd: string;
+    git_branch: string | null;
+    session_name: string | null;
+    started_at: string | null;
+    ended_at: string | null;
+    turn_count: number;
+    entry_count: number;
+    branch_count: number;
+    first_user_msg: string | null;
+    touched_files_json: string;
+    milestone_count: number;
+  }>;
+
+  return rows.map((r) => {
+    let touchedFiles: string[] = [];
+    try {
+      touchedFiles = JSON.parse(r.touched_files_json) as string[];
+    } catch {
+      touchedFiles = [];
+    }
+    return {
+      sessionId: r.session_id,
+      cwd: r.cwd,
+      gitBranch: r.git_branch,
+      sessionName: r.session_name,
+      startedAt: r.started_at,
+      endedAt: r.ended_at,
+      turnCount: r.turn_count,
+      entryCount: r.entry_count,
+      branchCount: r.branch_count,
+      firstUserMsg: r.first_user_msg,
+      touchedFiles: touchedFiles.slice(0, 15),
+      milestoneCount: r.milestone_count,
+    };
+  });
+}
+
+export interface SearchOptions {
+  query: string;
+  scope?: SearchScope;
+  includeAbandonedBranches?: boolean;
+  sessionId?: string;
+  since?: string;
+  until?: string;
+  limit?: number;
+}
+
+export interface SearchHit {
+  docId: string;
+  scope: string;
+  sessionId: string;
+  entryId: string;
+  timestamp: string;
+  isActiveBranch: boolean;
+  title: string;
+  snippet: string;
+}
+
+function escapeFtsTerm(term: string): string {
+  return `"${term.replace(/"/g, '""')}"`;
+}
+
+function makeSnippet(text: string, terms: string[], maxLen = 260): string {
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxLen) return cleaned;
+
+  const lower = cleaned.toLowerCase();
+  let bestPos = -1;
+  for (const term of terms) {
+    const idx = lower.indexOf(term.toLowerCase());
+    if (idx >= 0 && (bestPos === -1 || idx < bestPos)) {
+      bestPos = idx;
+    }
+  }
+
+  if (bestPos < 0) {
+    return `${cleaned.slice(0, maxLen - 1)}…`;
+  }
+
+  const start = Math.max(0, bestPos - Math.floor(maxLen * 0.3));
+  const end = Math.min(cleaned.length, start + maxLen);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < cleaned.length ? "…" : "";
+  return `${prefix}${cleaned.slice(start, end)}${suffix}`;
+}
+
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** FTS scopes written once per session entry, as opposed to milestones and commits. */
+const ENTRY_SCOPES: ReadonlySet<string> = new Set(["dialogue", "thinking", "tool"]);
+
+/**
+ * A date-only upper bound has to include that whole day. Timestamps sort as
+ * text and carry a time suffix, so `<= "2026-12-04"` silently excludes every
+ * entry dated 2026-12-04.
+ */
+function upperBound(value: string): string {
+  return DATE_ONLY.test(value) ? `${value}\uFFFF` : value;
+}
+
+export function resolveSessionId(db: DatabaseSync, idOrPrefix: string): string {
+  const exact = db
+    .prepare("SELECT session_id FROM sessions WHERE session_id = ?")
+    .get(idOrPrefix) as { session_id: string } | undefined;
+  if (exact) return exact.session_id;
+
+  // substr instead of LIKE: custom session ids may contain `_` or `%`.
+  const shown = 6;
+  const prefixMatches = db
+    .prepare(
+      `SELECT session_id FROM sessions WHERE substr(session_id, 1, length(?)) = ?
+       ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ${shown + 1}`,
+    )
+    .all(idOrPrefix, idOrPrefix) as Array<{ session_id: string }>;
+  if (prefixMatches.length === 1) {
+    return prefixMatches[0]!.session_id;
+  }
+  if (prefixMatches.length > 1) {
+    const listed = prefixMatches.slice(0, shown).map((m) => m.session_id);
+    const more = prefixMatches.length > shown ? ", ..." : "";
+    throw new Error(
+      `Session id prefix "${idOrPrefix}" is ambiguous: ${listed.join(", ")}${more}. Pass the full session id.`,
+    );
+  }
+  return idOrPrefix;
+}
+
+export function searchMemory(
+  db: DatabaseSync,
+  options: SearchOptions,
+): SearchHit[] {
+  const rawQuery = options.query.trim();
+  if (!rawQuery) return [];
+
+  const tokens = Array.from(
+    new Set(
+      rawQuery
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0),
+    ),
+  );
+  if (tokens.length === 0) return [];
+
+  const trigramTerms = tokens.filter((t) => [...t].length >= 3);
+  const shortTerms = tokens.filter((t) => [...t].length < 3);
+
+  const scope = options.scope ?? "all";
+  const includeAbandoned = options.includeAbandonedBranches !== false;
+  const limit = Math.min(Math.max(options.limit ?? 15, 1), 50);
+
+  const clauses: string[] = [];
+  const filterParams: Array<string | number> = [];
+
+  if (scope !== "all") {
+    clauses.push("scope = ?");
+    filterParams.push(scope);
+  }
+  if (!includeAbandoned) {
+    clauses.push("is_active_branch = '1'");
+  }
+  if (options.sessionId) {
+    clauses.push("session_id = ?");
+    filterParams.push(resolveSessionId(db, options.sessionId));
+  }
+  if (options.since) {
+    clauses.push("timestamp >= ?");
+    filterParams.push(options.since);
+  }
+  if (options.until) {
+    clauses.push("timestamp <= ?");
+    filterParams.push(upperBound(options.until));
+  }
+
+  type RawFtsRow = {
+    doc_id: string;
+    scope: string;
+    session_id: string;
+    entry_id: string;
+    timestamp: string;
+    is_active_branch: string;
+    title: string;
+    body: string;
+  };
+
+  const selectRows = (
+    where: string[],
+    params: Array<string | number>,
+    orderBy: string,
+  ): RawFtsRow[] =>
+    db
+      .prepare(
+        `SELECT doc_id, scope, session_id, entry_id, timestamp, is_active_branch, title, body
+         FROM memory_fts
+         WHERE ${where.join(" AND ")}
+         ORDER BY ${orderBy}
+         LIMIT ?`,
+      )
+      .all(...params, limit) as RawFtsRow[];
+
+  const containsClause = "instr(lower(title || ' ' || body), lower(?)) > 0";
+
+  // bm25 takes one weight per column; memory_fts has eight, so the two content
+  // columns (title, body) sit at the end. Shorter weight lists land on doc_id and
+  // scope and leave the ranking untouched.
+  const matchOrder = "bm25(memory_fts, 0, 0, 0, 0, 0, 0, 2.0, 1.0), timestamp DESC";
+
+  const runMatch = (joiner: " " | " OR "): RawFtsRow[] =>
+    selectRows(
+      ["memory_fts MATCH ?", ...clauses, ...shortTerms.map(() => containsClause)],
+      [
+        trigramTerms.map(escapeFtsTerm).join(joiner),
+        ...filterParams,
+        ...shortTerms,
+      ],
+      matchOrder,
+    );
+
+  const runContains = (mode: "AND" | "OR"): RawFtsRow[] =>
+    selectRows(
+      [...clauses, `(${tokens.map(() => containsClause).join(` ${mode} `)})`],
+      [...filterParams, ...tokens],
+      "timestamp DESC",
+    );
+
+  let rows: RawFtsRow[] = [];
+  if (trigramTerms.length > 0) {
+    rows = runMatch(" ");
+    if (rows.length === 0 && trigramTerms.length > 1) {
+      rows = runMatch(" OR ");
+    }
+  } else {
+    rows = runContains("AND");
+    if (rows.length === 0 && tokens.length > 1) {
+      rows = runContains("OR");
+    }
+  }
+
+  // Entry documents index only their own text; the session title is attached
+  // here for display. Indexing it on every entry made every entry of a session
+  // match the session topic, so topic searches returned bare tool calls.
+  const sessionTitles = new Map<string, string>();
+  const entrySessionIds = Array.from(
+    new Set(rows.filter((r) => ENTRY_SCOPES.has(r.scope)).map((r) => r.session_id)),
+  );
+  if (entrySessionIds.length > 0) {
+    const titleRows = db
+      .prepare(
+        `SELECT session_id, COALESCE(NULLIF(session_name, ''), first_user_msg, session_id) AS title
+         FROM sessions WHERE session_id IN (${entrySessionIds.map(() => "?").join(", ")})`,
+      )
+      .all(...entrySessionIds) as Array<{ session_id: string; title: string }>;
+    for (const row of titleRows) sessionTitles.set(row.session_id, row.title);
+  }
+
+  return rows.map((r) => {
+    const sessionTitle = ENTRY_SCOPES.has(r.scope) ? sessionTitles.get(r.session_id) : undefined;
+    return {
+      docId: r.doc_id,
+      scope: r.scope,
+      sessionId: r.session_id,
+      entryId: r.entry_id,
+      timestamp: r.timestamp,
+      isActiveBranch: r.is_active_branch !== "0",
+      title: sessionTitle ? `${r.title} | ${sessionTitle}` : r.title,
+      snippet: makeSnippet(r.body || r.title, tokens),
+    };
+  });
+}
+
+export interface ReadSessionOptions {
+  sessionId: string;
+  entryId?: string;
+  fromSeq?: number;
+  toSeq?: number;
+  window?: number;
+  mode?: "window" | "branch";
+  includeThinking?: boolean;
+  includeRawToolOutput?: boolean;
+}
+
+export interface RenderedEntry {
+  seq: number;
+  entryId: string;
+  parentId: string | null;
+  entryType: string;
+  role: string | null;
+  timestamp: string | null;
+  isActiveBranch: boolean;
+  toolName: string | null;
+  targetFiles: string[];
+  isError: boolean;
+  content: string;
+  thinking?: string;
+}
+
+function extractRawToolText(rawJson: string): string {
+  try {
+    const rec = JSON.parse(rawJson) as {
+      message?: { content?: unknown };
+    };
+    const content = rec.message?.content;
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .filter(
+          (b): b is { type: string; text: string } =>
+            Boolean(b && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: string }).text === "string"),
+        )
+        .map((b) => b.text)
+        .join("\n");
+    }
+  } catch {
+    // Ignore parse failures
+  }
+  return "";
+}
+
+const MAX_CHARS_PER_ENTRY = 4000;
+
+function clip(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`;
+}
+
+export function readSessionEntries(
+  db: DatabaseSync,
+  options: ReadSessionOptions,
+): {
+  sessionId: string;
+  totalEntries: number;
+  entries: RenderedEntry[];
+  /** Seq window actually read; null in branch mode. */
+  range: { fromSeq: number; toSeq: number } | null;
+  /** True when the requested window was cut short. */
+  truncated: boolean;
+} {
+  const sessionId = resolveSessionId(db, options.sessionId);
+  const countRow = db
+    .prepare("SELECT COUNT(*) AS cnt FROM entries WHERE session_id = ?")
+    .get(sessionId) as { cnt: number };
+  const totalEntries = countRow.cnt;
+  if (totalEntries === 0) {
+    return { sessionId, totalEntries: 0, entries: [], range: null, truncated: false };
+  }
+
+  const maxChars = MAX_CHARS_PER_ENTRY;
+  const mode = options.mode ?? "window";
+  const branchAnchor = options.entryId;
+  if (mode === "branch" && !branchAnchor) {
+    throw new Error(
+      "mode='branch' requires entry_id: it walks the parentId chain up from that entry.",
+    );
+  }
+
+  type RawEntryRow = {
+    seq: number;
+    entry_id: string;
+    parent_id: string | null;
+    entry_type: string;
+    role: string | null;
+    timestamp: string | null;
+    is_active_branch: number;
+    text_content: string;
+    thinking_content: string;
+    tool_name: string | null;
+    target_files: string;
+    is_error: number;
+    error_summary: string;
+    raw_json: string;
+  };
+
+  let selected: RawEntryRow[] = [];
+  let range: { fromSeq: number; toSeq: number } | null = null;
+  let truncated = false;
+
+  if (mode === "branch" && branchAnchor) {
+    const allRows = db
+      .prepare(
+        `SELECT seq, entry_id, parent_id, entry_type, role, timestamp,
+                is_active_branch, text_content, thinking_content, tool_name,
+                target_files, is_error, error_summary, raw_json
+         FROM entries
+         WHERE session_id = ?`,
+      )
+      .all(sessionId) as RawEntryRow[];
+
+    const byId = new Map<string, RawEntryRow>();
+    for (const r of allRows) {
+      byId.set(r.entry_id, r);
+    }
+
+    const chain: RawEntryRow[] = [];
+    const seen = new Set<string>();
+    const maxAncestors = Math.min(Math.max((options.window ?? 20) * 2, 1), 100);
+    let cursor: string | null = branchAnchor;
+    while (cursor && !seen.has(cursor) && chain.length < maxAncestors) {
+      seen.add(cursor);
+      const node = byId.get(cursor);
+      if (!node) break;
+      chain.push(node);
+      cursor = node.parent_id;
+    }
+    truncated = chain.length >= maxAncestors && Boolean(cursor);
+    selected = chain.reverse();
+  } else {
+    let fromSeq = options.fromSeq ?? 1;
+    let toSeq = options.toSeq ?? fromSeq + 20;
+
+    if (branchAnchor) {
+      const anchor = db
+        .prepare(
+          "SELECT seq FROM entries WHERE session_id = ? AND entry_id = ?",
+        )
+        .get(sessionId, branchAnchor) as { seq: number } | undefined;
+      if (!anchor) {
+        throw new Error(
+          `entry_id "${branchAnchor}" was not found in session ${sessionId}.`,
+        );
+      }
+      const halfWindow = Math.min(Math.max(options.window ?? 8, 1), 40);
+      fromSeq = Math.max(1, anchor.seq - halfWindow);
+      toSeq = anchor.seq + halfWindow;
+    }
+
+    if (toSeq - fromSeq > 80) {
+      toSeq = fromSeq + 80;
+      truncated = true;
+    }
+    range = { fromSeq, toSeq };
+
+    selected = db
+      .prepare(
+        `SELECT seq, entry_id, parent_id, entry_type, role, timestamp,
+                is_active_branch, text_content, thinking_content, tool_name,
+                target_files, is_error, error_summary, raw_json
+         FROM entries
+         WHERE session_id = ? AND seq >= ? AND seq <= ?
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId, fromSeq, toSeq) as RawEntryRow[];
+  }
+
+  const entries: RenderedEntry[] = selected
+    .filter((r) => !(r.entry_type === "message" && r.role === "system"))
+    .map((r) => {
+      let targetFiles: string[] = [];
+      try {
+        targetFiles = JSON.parse(r.target_files) as string[];
+      } catch {
+        targetFiles = [];
+      }
+
+      let content = r.text_content;
+      if (r.role === "toolResult") {
+        if (options.includeRawToolOutput) {
+          const rawText = extractRawToolText(r.raw_json);
+          content = rawText
+            ? clip(rawText, maxChars)
+            : r.error_summary || "(empty tool output)";
+        } else {
+          content = r.is_error
+            ? `[tool error: ${r.tool_name ?? "tool"}] ${r.error_summary || "(error)"}`
+            : `[tool result: ${r.tool_name ?? "tool"}, ${r.raw_json.length} bytes raw; pass include_raw_tool_output=true to inspect]`;
+        }
+      } else {
+        content = clip(content, maxChars);
+      }
+
+      const rendered: RenderedEntry = {
+        seq: r.seq,
+        entryId: r.entry_id,
+        parentId: r.parent_id,
+        entryType: r.entry_type,
+        role: r.role,
+        timestamp: r.timestamp,
+        isActiveBranch: r.is_active_branch === 1,
+        toolName: r.tool_name,
+        targetFiles,
+        isError: r.is_error === 1,
+        content,
+      };
+
+      if (options.includeThinking && r.thinking_content) {
+        rendered.thinking = clip(r.thinking_content, maxChars);
+      }
+      return rendered;
+    });
+
+  return {
+    sessionId,
+    totalEntries,
+    entries,
+    range,
+    truncated,
+  };
+}
+
+const ALLOWED_SQL_PREFIX =
+  /^(SELECT|WITH|EXPLAIN|PRAGMA\s+(table_info|table_list|index_list))\b/i;
+
+function stripLeadingComments(sql: string): string {
+  let rest = sql.trimStart();
+  for (;;) {
+    if (rest.startsWith("--")) {
+      const nl = rest.indexOf("\n");
+      if (nl < 0) return "";
+      rest = rest.slice(nl + 1).trimStart();
+      continue;
+    }
+    if (rest.startsWith("/*")) {
+      const end = rest.indexOf("*/", 2);
+      if (end < 0) return "";
+      rest = rest.slice(end + 2).trimStart();
+      continue;
+    }
+    return rest;
+  }
+}
+
+/**
+ * Reject stacked statements while ignoring a `;` inside a string, a `--` comment
+ * or a block comment. `SELECT 1 -- note; here` is a legal single statement.
+ */
+function hasMultipleStatements(sql: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let sawSemicolon = false;
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]!;
+
+    if (inSingle || inDouble) {
+      if (ch === (inSingle ? "'" : '"')) {
+        inSingle = false;
+        inDouble = false;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      if (sawSemicolon) return true;
+      inSingle = ch === "'";
+      inDouble = ch === '"';
+      continue;
+    }
+
+    if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i);
+      if (nl < 0) return false;
+      i = nl;
+      continue;
+    }
+
+    if (ch === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      if (end < 0) return false;
+      i = end + 1;
+      continue;
+    }
+
+    if (ch === ";") {
+      sawSemicolon = true;
+      continue;
+    }
+
+    if (sawSemicolon && ch.trim().length > 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function runReadOnlySql(
+  dbPath: string,
+  sql: string,
+  maxRows = 100,
+): {
+  rows: Array<Record<string, unknown>>;
+  truncated: boolean;
+} {
+  const cleaned = stripLeadingComments(sql.trim());
+  if (!ALLOWED_SQL_PREFIX.test(cleaned)) {
+    throw new Error(
+      "Only read-only SELECT / WITH / EXPLAIN / PRAGMA table_info queries are allowed.",
+    );
+  }
+  if (hasMultipleStatements(cleaned)) {
+    throw new Error("Only a single SQL statement is allowed per query.");
+  }
+
+  const limit = Math.min(Math.max(maxRows, 1), 500);
+  const roDb = openReadOnlyMemoryDb(dbPath);
+  try {
+    const stmt = roDb.prepare(cleaned);
+    const rows: Array<Record<string, unknown>> = [];
+    let truncated = false;
+    // Iterate rather than materialise: `SELECT * FROM entries` would otherwise
+    // pull tens of megabytes of raw_json into memory before the row limit applies.
+    for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {
+      if (rows.length === limit) {
+        truncated = true;
+        break;
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(row)) {
+        if (typeof v === "string" && v.length > 2000) {
+          out[k] = `${v.slice(0, 2000)}… [truncated ${v.length - 2000} chars]`;
+        } else {
+          out[k] = v;
+        }
+      }
+      rows.push(out);
+    }
+
+    return { rows, truncated };
+  } finally {
+    roDb.close();
+  }
+}
+
+export interface PinNoteParams {
+  sessionId: string | null;
+  entryId: string | null;
+  kind: NoteKind;
+  text: string;
+  gitBranch: string | null;
+  files?: string[];
+}
+
+export function insertPinNote(
+  db: DatabaseSync,
+  params: PinNoteParams,
+): { milestoneId: string; timestamp: string } {
+  const timestamp = new Date().toISOString();
+  const suffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const milestoneId = `pin:${params.sessionId ?? "standalone"}:${params.entryId ?? suffix}:${suffix}`;
+  const first =
+    params.text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) ?? params.text;
+  const title = `[${params.kind}] ${first.slice(0, 100)}`;
+  const filesJson = JSON.stringify(params.files ?? []);
+
+  runInTransaction(db, () => {
+    db.prepare(
+      `INSERT OR REPLACE INTO milestones (
+        milestone_id, kind, timestamp, session_id, entry_id, git_branch,
+        commit_sha, title, summary, files_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      milestoneId,
+      params.kind,
+      timestamp,
+      params.sessionId,
+      params.entryId,
+      params.gitBranch,
+      null,
+      title,
+      params.text.trim(),
+      filesJson,
+    );
+
+    db.prepare(
+      `INSERT INTO memory_fts (
+        doc_id, scope, session_id, entry_id, timestamp, is_active_branch, title, body
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      `milestone:${milestoneId}`,
+      "note",
+      params.sessionId ?? "",
+      params.entryId ?? "",
+      timestamp,
+      "1",
+      title,
+      params.text.trim(),
+    );
+  });
+
+  return { milestoneId, timestamp };
+}
+
+export interface TimelineItem {
+  timestamp: string;
+  kind: MilestoneKind | "session";
+  branch: string | null;
+  ref: string;
+  title: string;
+  detail: string;
+}
+
+export function getTimeline(
+  db: DatabaseSync,
+  options: { limit?: number; includeGit?: boolean; branch?: string } = {},
+): TimelineItem[] {
+  const limit = Math.min(Math.max(options.limit ?? 40, 1), 200);
+  const includeGit = options.includeGit !== false;
+
+  const items: TimelineItem[] = [];
+
+  const sessionWhere = options.branch ? "WHERE git_branch LIKE ?" : "";
+  const sessionParams = options.branch ? [`%${options.branch}%`] : [];
+  const sessions = db
+    .prepare(
+      `SELECT session_id, git_branch, started_at, ended_at, turn_count, branch_count, session_name, first_user_msg
+       FROM sessions
+       ${sessionWhere}
+       ORDER BY COALESCE(started_at, ended_at) DESC
+       LIMIT ?`,
+    )
+    .all(...sessionParams, limit) as Array<{
+    session_id: string;
+    git_branch: string | null;
+    started_at: string | null;
+    ended_at: string | null;
+    turn_count: number;
+    branch_count: number;
+    session_name: string | null;
+    first_user_msg: string | null;
+  }>;
+
+  for (const s of sessions) {
+    const ts = s.started_at ?? s.ended_at ?? "";
+    if (!ts) continue;
+    items.push({
+      timestamp: ts,
+      kind: "session",
+      branch: s.git_branch,
+      ref: s.session_id,
+      title: s.session_name || s.first_user_msg || "(session)",
+      detail: `${s.turn_count} turns${s.branch_count > 1 ? `, ${s.branch_count} branches` : ""}`,
+    });
+  }
+
+  const msWhere: string[] = [];
+  const msParams: Array<string | number> = [];
+  if (!includeGit) {
+    msWhere.push("kind != 'git_commit'");
+  }
+  if (options.branch) {
+    msWhere.push("git_branch LIKE ?");
+    msParams.push(`%${options.branch}%`);
+  }
+  const msWhereSql = msWhere.length > 0 ? `WHERE ${msWhere.join(" AND ")}` : "";
+
+  const milestones = db
+    .prepare(
+      `SELECT kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary
+       FROM milestones
+       ${msWhereSql}
+       ORDER BY timestamp DESC
+       LIMIT ?`,
+    )
+    .all(...msParams, limit) as Array<{
+    kind: MilestoneKind;
+    timestamp: string;
+    session_id: string | null;
+    entry_id: string | null;
+    git_branch: string | null;
+    commit_sha: string | null;
+    title: string;
+    summary: string;
+  }>;
+
+  for (const m of milestones) {
+    const ref = m.commit_sha
+      ? m.commit_sha.slice(0, 7)
+      : m.session_id
+        ? `${m.session_id}${m.entry_id ? `#${m.entry_id}` : ""}`
+        : "note";
+    const detailLine =
+      m.summary
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean) ?? "";
+    items.push({
+      timestamp: m.timestamp,
+      kind: m.kind,
+      branch: m.git_branch,
+      ref,
+      title: m.title,
+      detail: detailLine.slice(0, 140),
+    });
+  }
+
+  // Take the most recent `limit` items, then present chronologically (oldest -> newest)
+  items.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  return items.slice(0, limit).reverse();
+}
+
+export function buildL0PromptContext(
+  db: DatabaseSync,
+  location: ProjectLocation,
+): string {
+  const counts = db
+    .prepare(
+      `SELECT
+        (SELECT COUNT(*) FROM worktrees) AS wt_count,
+        (SELECT COUNT(*) FROM sessions) AS session_count,
+        (SELECT COUNT(*) FROM milestones WHERE kind IN ('decision','idea','deadend','note')) AS note_count,
+        (SELECT COUNT(*) FROM milestones WHERE kind = 'branch_summary') AS branch_summary_count,
+        (SELECT COUNT(*) FROM git_commits) AS commit_count`,
+    )
+    .get() as {
+    wt_count: number;
+    session_count: number;
+    note_count: number;
+    branch_summary_count: number;
+    commit_count: number;
+  };
+
+  const recentSessions = listSessions(db, { limit: 5 });
+  const recentNotes = db
+    .prepare(
+      `SELECT kind, timestamp, session_id, entry_id, title
+       FROM milestones
+       WHERE kind IN ('decision', 'idea', 'deadend', 'note')
+       ORDER BY timestamp DESC
+       LIMIT 5`,
+    )
+    .all() as Array<{
+    kind: string;
+    timestamp: string;
+    session_id: string | null;
+    entry_id: string | null;
+    title: string;
+  }>;
+
+  const lines: string[] = [
+    "<project_memory>",
+    `Lossless project memory DB (${location.dbPath}) spans ${counts.session_count} sessions across ${counts.wt_count} worktree(s), ${counts.note_count} pinned note(s), ${counts.branch_summary_count} abandoned-branch summary(ies), and ${counts.commit_count} git commit(s).`,
+    "Use `memory_list_sessions`, `memory_search`, `memory_read`, and `memory_sql` to inspect past reasoning, rejected branches, experiment outputs, and commits verbatim on demand. Use `memory_pin` when the user makes a key decision, discovers an insight, or hits an instructive dead-end worth citing in future articles/reports.",
+  ];
+
+  if (recentSessions.length > 0) {
+    lines.push("Recent sessions:");
+    for (const s of recentSessions) {
+      const date = (s.startedAt ?? s.endedAt ?? "").slice(0, 10) || "unknown";
+      const br = s.gitBranch ? ` [${s.gitBranch}]` : "";
+      const topic = s.sessionName || s.firstUserMsg || "(untitled)";
+      lines.push(
+        `- ${date} ${s.sessionId}${br} (${s.turnCount} turns): ${topic.slice(0, 100)}`,
+      );
+    }
+  }
+
+  if (recentNotes.length > 0) {
+    lines.push("Recent pinned notes:");
+    for (const n of recentNotes) {
+      const date = n.timestamp.slice(0, 10);
+      const ref = n.session_id
+        ? ` (${n.session_id}${n.entry_id ? `#${n.entry_id}` : ""})`
+        : "";
+      lines.push(`- ${date}${ref}: ${n.title}`);
+    }
+  }
+
+  lines.push("</project_memory>");
+  return lines.join("\n");
+}
+
+export function formatTimelineText(
+  location: ProjectLocation,
+  items: TimelineItem[],
+): string {
+  const header = `Project Memory Timeline (${location.dbPath})`;
+  if (items.length === 0) {
+    return `${header}\n\n(No sessions, notes, or git commits indexed yet.)`;
+  }
+  const lines: string[] = [header, ""];
+  for (const item of items) {
+    const dt = item.timestamp.replace("T", " ").slice(0, 16);
+    const br = item.branch ? ` [${item.branch}]` : "";
+    const tag = item.kind.toUpperCase();
+    lines.push(`${dt} | ${tag.padEnd(14)} | ${item.ref}${br} — ${item.title}`);
+  }
+  return lines.join("\n");
+}

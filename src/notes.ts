@@ -1,0 +1,146 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import type { MemoryStatements } from "./db.ts";
+import type { NoteKind } from "./types.ts";
+
+/**
+ * Pi records its own notes in its session JSONL, which the index is rebuilt
+ * from. Agents that are not Pi have no such log, so their notes go to an
+ * append-only JSONL file next to the database. Like the session logs it is the
+ * source of truth: deleting the database and re-syncing restores every note.
+ *
+ * The file name extends the database file name, so the `<db>*` ignore rule for
+ * a plain-directory database also covers it.
+ */
+export function notesLogPath(dbPath: string): string {
+  return `${dbPath}.notes.jsonl`;
+}
+
+export interface NoteRecord {
+  type: "note";
+  id: string;
+  timestamp: string;
+  kind: NoteKind;
+  text: string;
+  /** Who wrote it, for example `agy` or a herdr terminal name. */
+  agent: string;
+  gitBranch: string | null;
+  cwd: string;
+  files: string[];
+}
+
+const NOTE_KINDS: ReadonlySet<string> = new Set(["decision", "idea", "deadend", "note"]);
+
+export function isNoteKind(value: string): value is NoteKind {
+  return NOTE_KINDS.has(value);
+}
+
+export function appendNote(
+  dbPath: string,
+  note: Omit<NoteRecord, "type" | "id" | "timestamp">,
+): NoteRecord {
+  const record: NoteRecord = {
+    type: "note",
+    id: randomUUID(),
+    timestamp: new Date().toISOString(),
+    ...note,
+  };
+  const path = notesLogPath(dbPath);
+  mkdirSync(dirname(path), { recursive: true });
+  // One short line per append; concurrent writers never interleave within it.
+  appendFileSync(path, JSON.stringify(record) + "\n");
+  return record;
+}
+
+function parseNoteLine(line: string): NoteRecord | null {
+  let value: Partial<NoteRecord>;
+  try {
+    value = JSON.parse(line) as Partial<NoteRecord>;
+  } catch {
+    return null;
+  }
+  if (
+    value.type !== "note" ||
+    typeof value.id !== "string" ||
+    typeof value.text !== "string" ||
+    !value.text.trim() ||
+    typeof value.timestamp !== "string"
+  ) {
+    return null;
+  }
+  return {
+    type: "note",
+    id: value.id,
+    timestamp: value.timestamp,
+    kind: typeof value.kind === "string" && isNoteKind(value.kind) ? value.kind : "note",
+    text: value.text.trim(),
+    agent: typeof value.agent === "string" && value.agent ? value.agent : "agent",
+    gitBranch: typeof value.gitBranch === "string" ? value.gitBranch : null,
+    cwd: typeof value.cwd === "string" ? value.cwd : "",
+    files: Array.isArray(value.files)
+      ? value.files.filter((file): file is string => typeof file === "string")
+      : [],
+  };
+}
+
+export const NOTE_MILESTONE_PREFIX = "agent-note:";
+
+/**
+ * Index every note from the given logs that the database does not hold yet.
+ * Notes are immutable, so a note that is already indexed never needs rewriting.
+ */
+export function ingestNoteLogs(
+  db: DatabaseSync,
+  stmts: MemoryStatements,
+  logPaths: string[],
+): number {
+  const existing = new Set(
+    (
+      db
+        .prepare("SELECT milestone_id FROM milestones WHERE milestone_id LIKE ?")
+        .all(`${NOTE_MILESTONE_PREFIX}%`) as Array<{ milestone_id: string }>
+    ).map((row) => row.milestone_id),
+  );
+
+  let added = 0;
+  for (const path of logPaths) {
+    if (!existsSync(path)) continue;
+    for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const note = parseNoteLine(line);
+      if (!note) continue;
+      const milestoneId = `${NOTE_MILESTONE_PREFIX}${note.id}`;
+      if (existing.has(milestoneId)) continue;
+      existing.add(milestoneId);
+
+      const firstLine = note.text.split(/\r?\n/).find((l) => l.trim()) ?? note.text;
+      const title = `[${note.kind}] (${note.agent}) ${firstLine.trim().slice(0, 100)}`;
+      stmts.upsertMilestone.run(
+        milestoneId,
+        note.kind,
+        note.timestamp,
+        null,
+        null,
+        note.gitBranch,
+        null,
+        title,
+        note.text,
+        JSON.stringify(note.files),
+      );
+      stmts.insertFts.run(
+        `milestone:${milestoneId}`,
+        "note",
+        "",
+        "",
+        note.timestamp,
+        "1",
+        title,
+        note.text,
+      );
+      added++;
+    }
+  }
+  return added;
+}
