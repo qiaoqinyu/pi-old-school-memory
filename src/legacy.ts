@@ -78,8 +78,8 @@ function readWorktrees(dbPath: string): WorktreeRow[] {
 export function importLegacyDatabases(
   db: DatabaseSync,
   location: ProjectLocation,
+  candidates: string[] = findLegacyDatabases(location),
 ): LegacyImportSummary | null {
-  const candidates = findLegacyDatabases(location);
   if (candidates.length === 0 || !location.gitTopLevel) return null;
 
   const inside = insideDir(resolve(location.gitTopLevel));

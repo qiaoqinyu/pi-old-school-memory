@@ -118,16 +118,18 @@ function getUserVersion(db: DatabaseSync): number {
 export function openMemoryDb(dbPath: string): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA busy_timeout = 5000;");
+  db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
 
   // DDL only runs on a database older than this code (~3ms saved per open). A
-  // newer database is left alone rather than having its version lowered. The
-  // transaction keeps two worktrees opening a fresh database from racing.
-  const version = getUserVersion(db);
-  if (version < SCHEMA_VERSION) {
+  // newer database is left alone rather than having its version lowered. Re-read
+  // user_version inside BEGIN IMMEDIATE so two concurrent openers cannot both
+  // run the v1 -> v2 wipe.
+  if (getUserVersion(db) < SCHEMA_VERSION) {
     runInTransaction(db, () => {
+      const version = getUserVersion(db);
+      if (version >= SCHEMA_VERSION) return;
       db.exec(SCHEMA_SQL);
       if (version === 1) {
         // v2 stopped writing the session title into every entry's FTS title.
@@ -186,6 +188,7 @@ export interface MemoryStatements {
   deleteMilestones: StatementSync;
   deleteFts: StatementSync;
   deleteSession: StatementSync;
+  upsertWorktree: StatementSync;
   upsertSession: StatementSync;
   insertEntry: StatementSync;
   insertFts: StatementSync;
@@ -193,7 +196,10 @@ export interface MemoryStatements {
   upsertGitCommit: StatementSync;
   updateGitCommitRefs: StatementSync;
   updateGitMilestoneBranch: StatementSync;
-  deleteFtsByDoc: StatementSync;
+  selectRawJsonAtSeq: StatementSync;
+  updateEntryActive: StatementSync;
+  selectActiveEntryIds: StatementSync;
+  selectSessionMilestones: StatementSync;
 }
 
 /** Statements are prepared once per sync instead of once per session file. */
@@ -203,6 +209,14 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
     deleteMilestones: db.prepare("DELETE FROM milestones WHERE session_id = ?"),
     deleteFts: db.prepare("DELETE FROM memory_fts WHERE session_id = ?"),
     deleteSession: db.prepare("DELETE FROM sessions WHERE session_id = ?"),
+    upsertWorktree: db.prepare(
+      `INSERT INTO worktrees (cwd, session_dir, last_branch, last_seen_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(cwd) DO UPDATE SET
+         session_dir = excluded.session_dir,
+         last_branch = COALESCE(excluded.last_branch, worktrees.last_branch),
+         last_seen_at = excluded.last_seen_at`,
+    ),
     upsertSession: db.prepare(
       `INSERT OR REPLACE INTO sessions (
         session_id, cwd, file_path, git_branch, session_name, parent_session,
@@ -239,7 +253,18 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
     updateGitMilestoneBranch: db.prepare(
       "UPDATE milestones SET git_branch = ? WHERE milestone_id = ?",
     ),
-    deleteFtsByDoc: db.prepare("DELETE FROM memory_fts WHERE doc_id = ?"),
+    selectRawJsonAtSeq: db.prepare(
+      "SELECT raw_json FROM entries WHERE session_id = ? AND seq = ?",
+    ),
+    updateEntryActive: db.prepare(
+      "UPDATE entries SET is_active_branch = ? WHERE session_id = ? AND entry_id = ?",
+    ),
+    selectActiveEntryIds: db.prepare(
+      "SELECT entry_id FROM entries WHERE session_id = ? AND is_active_branch = 1",
+    ),
+    selectSessionMilestones: db.prepare(
+      "SELECT milestone_id, entry_id, title, summary FROM milestones WHERE session_id = ?",
+    ),
   };
 }
 

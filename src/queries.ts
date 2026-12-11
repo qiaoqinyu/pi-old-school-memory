@@ -1,6 +1,18 @@
 import type { DatabaseSync } from "node:sqlite";
 import { openReadOnlyMemoryDb, runInTransaction } from "./db.ts";
+import { extractTextFromContent, firstLine } from "./session-parser.ts";
 import type { MilestoneKind, NoteKind, ProjectLocation, SearchScope } from "./types.ts";
+
+function parseStringArray(json: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
 
 export interface ListSessionsOptions {
   branch?: string;
@@ -79,28 +91,20 @@ export function listSessions(
     milestone_count: number;
   }>;
 
-  return rows.map((r) => {
-    let touchedFiles: string[] = [];
-    try {
-      touchedFiles = JSON.parse(r.touched_files_json) as string[];
-    } catch {
-      touchedFiles = [];
-    }
-    return {
-      sessionId: r.session_id,
-      cwd: r.cwd,
-      gitBranch: r.git_branch,
-      sessionName: r.session_name,
-      startedAt: r.started_at,
-      endedAt: r.ended_at,
-      turnCount: r.turn_count,
-      entryCount: r.entry_count,
-      branchCount: r.branch_count,
-      firstUserMsg: r.first_user_msg,
-      touchedFiles: touchedFiles.slice(0, 15),
-      milestoneCount: r.milestone_count,
-    };
-  });
+  return rows.map((r) => ({
+    sessionId: r.session_id,
+    cwd: r.cwd,
+    gitBranch: r.git_branch,
+    sessionName: r.session_name,
+    startedAt: r.started_at,
+    endedAt: r.ended_at,
+    turnCount: r.turn_count,
+    entryCount: r.entry_count,
+    branchCount: r.branch_count,
+    firstUserMsg: r.first_user_msg,
+    touchedFiles: parseStringArray(r.touched_files_json).slice(0, 15),
+    milestoneCount: r.milestone_count,
+  }));
 }
 
 export interface SearchOptions {
@@ -364,24 +368,11 @@ export interface RenderedEntry {
 
 function extractRawToolText(rawJson: string): string {
   try {
-    const rec = JSON.parse(rawJson) as {
-      message?: { content?: unknown };
-    };
-    const content = rec.message?.content;
-    if (typeof content === "string") return content;
-    if (Array.isArray(content)) {
-      return content
-        .filter(
-          (b): b is { type: string; text: string } =>
-            Boolean(b && typeof b === "object" && (b as { type?: string }).type === "text" && typeof (b as { text?: string }).text === "string"),
-        )
-        .map((b) => b.text)
-        .join("\n");
-    }
+    const rec = JSON.parse(rawJson) as { message?: { content?: unknown } };
+    return extractTextFromContent(rec.message?.content).text;
   } catch {
-    // Ignore parse failures
+    return "";
   }
-  return "";
 }
 
 const MAX_CHARS_PER_ENTRY = 4000;
@@ -436,41 +427,56 @@ export function readSessionEntries(
     is_error: number;
     error_summary: string;
     raw_json: string;
+    raw_len: number;
   };
+
+  const includeRaw = options.includeRawToolOutput === true;
+  const rawJsonSelect = includeRaw
+    ? "e.raw_json, length(e.raw_json) AS raw_len"
+    : "'' AS raw_json, length(e.raw_json) AS raw_len";
 
   let selected: RawEntryRow[] = [];
   let range: { fromSeq: number; toSeq: number } | null = null;
   let truncated = false;
 
   if (mode === "branch" && branchAnchor) {
-    const allRows = db
-      .prepare(
-        `SELECT seq, entry_id, parent_id, entry_type, role, timestamp,
-                is_active_branch, text_content, thinking_content, tool_name,
-                target_files, is_error, error_summary, raw_json
-         FROM entries
-         WHERE session_id = ?`,
-      )
-      .all(sessionId) as RawEntryRow[];
-
-    const byId = new Map<string, RawEntryRow>();
-    for (const r of allRows) {
-      byId.set(r.entry_id, r);
-    }
-
-    const chain: RawEntryRow[] = [];
-    const seen = new Set<string>();
     const maxAncestors = Math.min(Math.max((options.window ?? 20) * 2, 1), 100);
-    let cursor: string | null = branchAnchor;
-    while (cursor && !seen.has(cursor) && chain.length < maxAncestors) {
-      seen.add(cursor);
-      const node = byId.get(cursor);
-      if (!node) break;
-      chain.push(node);
-      cursor = node.parent_id;
+    const chainRows = db
+      .prepare(
+        `WITH RECURSIVE chain(entry_id, parent_id, depth, path) AS (
+           SELECT entry_id, parent_id, 1, char(31) || entry_id || char(31)
+           FROM entries
+           WHERE session_id = ? AND entry_id = ?
+           UNION ALL
+           SELECT e.entry_id, e.parent_id, c.depth + 1, c.path || e.entry_id || char(31)
+           FROM entries e
+           JOIN chain c ON e.session_id = ? AND e.entry_id = c.parent_id
+           WHERE c.depth <= ?
+             AND instr(c.path, char(31) || e.entry_id || char(31)) = 0
+         )
+         SELECT e.seq, e.entry_id, e.parent_id, e.entry_type, e.role, e.timestamp,
+                e.is_active_branch, e.text_content, e.thinking_content, e.tool_name,
+                e.target_files, e.is_error, e.error_summary, ${rawJsonSelect}
+         FROM chain c
+         JOIN entries e ON e.session_id = ? AND e.entry_id = c.entry_id
+         ORDER BY c.depth ASC`,
+      )
+      .all(
+        sessionId,
+        branchAnchor,
+        sessionId,
+        maxAncestors,
+        sessionId,
+      ) as RawEntryRow[];
+
+    if (chainRows.length === 0) {
+      throw new Error(
+        `entry_id "${branchAnchor}" was not found in session ${sessionId}.`,
+      );
     }
-    truncated = chain.length >= maxAncestors && Boolean(cursor);
-    selected = chain.reverse();
+
+    truncated = chainRows.length > maxAncestors;
+    selected = (truncated ? chainRows.slice(0, maxAncestors) : chainRows).reverse();
   } else {
     let fromSeq = options.fromSeq ?? 1;
     let toSeq = options.toSeq ?? fromSeq + 20;
@@ -499,12 +505,12 @@ export function readSessionEntries(
 
     selected = db
       .prepare(
-        `SELECT seq, entry_id, parent_id, entry_type, role, timestamp,
-                is_active_branch, text_content, thinking_content, tool_name,
-                target_files, is_error, error_summary, raw_json
-         FROM entries
-         WHERE session_id = ? AND seq >= ? AND seq <= ?
-         ORDER BY seq ASC`,
+        `SELECT e.seq, e.entry_id, e.parent_id, e.entry_type, e.role, e.timestamp,
+                e.is_active_branch, e.text_content, e.thinking_content, e.tool_name,
+                e.target_files, e.is_error, e.error_summary, ${rawJsonSelect}
+         FROM entries e
+         WHERE e.session_id = ? AND e.seq >= ? AND e.seq <= ?
+         ORDER BY e.seq ASC`,
       )
       .all(sessionId, fromSeq, toSeq) as RawEntryRow[];
   }
@@ -512,16 +518,11 @@ export function readSessionEntries(
   const entries: RenderedEntry[] = selected
     .filter((r) => !(r.entry_type === "message" && r.role === "system"))
     .map((r) => {
-      let targetFiles: string[] = [];
-      try {
-        targetFiles = JSON.parse(r.target_files) as string[];
-      } catch {
-        targetFiles = [];
-      }
+      const targetFiles = parseStringArray(r.target_files);
 
       let content = r.text_content;
       if (r.role === "toolResult") {
-        if (options.includeRawToolOutput) {
+        if (includeRaw) {
           const rawText = extractRawToolText(r.raw_json);
           content = rawText
             ? clip(rawText, maxChars)
@@ -529,7 +530,7 @@ export function readSessionEntries(
         } else {
           content = r.is_error
             ? `[tool error: ${r.tool_name ?? "tool"}] ${r.error_summary || "(error)"}`
-            : `[tool result: ${r.tool_name ?? "tool"}, ${r.raw_json.length} bytes raw; pass include_raw_tool_output=true to inspect]`;
+            : `[tool result: ${r.tool_name ?? "tool"}, ${r.raw_len} bytes raw; pass include_raw_tool_output=true to inspect]`;
         }
       } else {
         content = clip(content, maxChars);
@@ -704,12 +705,7 @@ export function insertPinNote(
   const timestamp = new Date().toISOString();
   const suffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const milestoneId = `pin:${params.sessionId ?? "standalone"}:${params.entryId ?? suffix}:${suffix}`;
-  const first =
-    params.text
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find(Boolean) ?? params.text;
-  const title = `[${params.kind}] ${first.slice(0, 100)}`;
+  const title = `[${params.kind}] ${firstLine(params.text, 100)}`;
   const filesJson = JSON.stringify(params.files ?? []);
 
   runInTransaction(db, () => {
@@ -838,18 +834,13 @@ export function getTimeline(
       : m.session_id
         ? `${m.session_id}${m.entry_id ? `#${m.entry_id}` : ""}`
         : "note";
-    const detailLine =
-      m.summary
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find(Boolean) ?? "";
     items.push({
       timestamp: m.timestamp,
       kind: m.kind,
       branch: m.git_branch,
       ref,
       title: m.title,
-      detail: detailLine.slice(0, 140),
+      detail: firstLine(m.summary, 140),
     });
   }
 

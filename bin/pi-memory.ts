@@ -9,9 +9,10 @@
  * Read results are JSON on stdout; errors go to stderr with exit code 1.
  */
 import { parseArgs } from "node:util";
-import { openMemoryDb } from "../src/db.ts";
 import { MEMORY_DB_SCHEMA_SUMMARY } from "../src/db.ts";
-import { appendNote, isNoteKind } from "../src/notes.ts";
+import { resolveProjectLocation } from "../src/git.ts";
+import { appendNote } from "../src/notes.ts";
+import { ensureDatabaseIgnored } from "../src/paths.ts";
 import {
   formatTimelineText,
   getTimeline,
@@ -20,8 +21,8 @@ import {
   runReadOnlySql,
   searchMemory,
 } from "../src/queries.ts";
-import { syncProjectMemory } from "../src/sync.ts";
-import type { SearchScope } from "../src/types.ts";
+import { syncProjectMemory, withSyncedMemoryDb } from "../src/sync.ts";
+import { isNoteKind, isSearchScope, SEARCH_SCOPES, type SearchScope } from "../src/types.ts";
 
 const USAGE = `pi-memory: search and write the shared project memory of Pi sessions, agent notes and git history.
 
@@ -100,23 +101,9 @@ function main(): void {
     return;
   }
 
-  const { location, stats } = syncProjectMemory({
-    cwd: process.cwd(),
-    force: command === "sync" && values.force === true,
-  });
-
   if (command === "where") {
+    const location = resolveProjectLocation(process.cwd());
     print({ dbPath: location.dbPath, isGitRepo: location.isGitRepo, gitBranch: location.gitBranch });
-    return;
-  }
-  if (command === "sync") {
-    print(stats);
-    return;
-  }
-  if (command === "sql") {
-    const sql = args.join(" ").trim();
-    if (!sql) fail('sql needs a query, e.g. pi-memory sql "SELECT kind, COUNT(*) FROM milestones GROUP BY kind"');
-    print(runReadOnlySql(location.dbPath, sql, toInt(values["max-rows"], "max-rows") ?? 100));
     return;
   }
   if (command === "pin") {
@@ -124,6 +111,10 @@ function main(): void {
     if (!kind || !isNoteKind(kind)) fail("pin needs a kind: decision, idea, deadend or note");
     const text = words.join(" ").trim();
     if (!text) fail("pin needs the note text");
+    const location = resolveProjectLocation(process.cwd());
+    if (!location.isGitRepo) {
+      ensureDatabaseIgnored(location.dbPath);
+    }
     const note = appendNote(location.dbPath, {
       kind,
       text,
@@ -137,9 +128,54 @@ function main(): void {
     print({ pinned: true, id: note.id, kind: note.kind, agent: note.agent, timestamp: note.timestamp });
     return;
   }
+  if (command === "sync") {
+    const { stats } = syncProjectMemory({
+      cwd: process.cwd(),
+      force: values.force === true,
+    });
+    print(stats);
+    return;
+  }
+  if (command === "sql") {
+    const sql = args.join(" ").trim();
+    if (!sql) fail('sql needs a query, e.g. pi-memory sql "SELECT kind, COUNT(*) FROM milestones GROUP BY kind"');
+    const { location } = syncProjectMemory({ cwd: process.cwd() });
+    print(runReadOnlySql(location.dbPath, sql, toInt(values["max-rows"], "max-rows") ?? 100));
+    return;
+  }
 
-  const db = openMemoryDb(location.dbPath);
-  try {
+  if (
+    command !== "sessions" &&
+    command !== "search" &&
+    command !== "read" &&
+    command !== "timeline"
+  ) {
+    fail(`unknown command "${command}". Run pi-memory --help.`);
+  }
+
+  let searchQuery = "";
+  let searchScope: SearchScope | undefined;
+  if (command === "search") {
+    searchQuery = args.join(" ").trim();
+    if (!searchQuery) fail("search needs a query");
+    if (values.scope !== undefined) {
+      if (!isSearchScope(values.scope)) {
+        fail(`--scope expects one of: ${SEARCH_SCOPES.join(", ")}`);
+      }
+      searchScope = values.scope;
+    }
+  }
+
+  let readMode: "window" | "branch" | undefined;
+  if (command === "read") {
+    if (!args[0]) fail("read needs a session id (from `pi-memory sessions` or `search`)");
+    if (values.mode !== undefined && values.mode !== "window" && values.mode !== "branch") {
+      fail("--mode expects window or branch");
+    }
+    readMode = values.mode;
+  }
+
+  withSyncedMemoryDb({ cwd: process.cwd() }, (db, location) => {
     switch (command) {
       case "sessions":
         print(
@@ -152,13 +188,11 @@ function main(): void {
           }),
         );
         return;
-      case "search": {
-        const query = args.join(" ").trim();
-        if (!query) fail("search needs a query");
+      case "search":
         print(
           searchMemory(db, {
-            query,
-            scope: values.scope as SearchScope | undefined,
+            query: searchQuery,
+            scope: searchScope,
             sessionId: values.session,
             since: values.since,
             until: values.until,
@@ -167,28 +201,20 @@ function main(): void {
           }),
         );
         return;
-      }
-      case "read": {
-        const [sessionId] = args;
-        if (!sessionId) fail("read needs a session id (from `pi-memory sessions` or `search`)");
-        const mode = values.mode;
-        if (mode !== undefined && mode !== "window" && mode !== "branch") {
-          fail("--mode expects window or branch");
-        }
+      case "read":
         print(
           readSessionEntries(db, {
-            sessionId,
+            sessionId: args[0]!,
             entryId: values.entry,
             fromSeq: toInt(values.from, "from"),
             toSeq: toInt(values.to, "to"),
             window: toInt(values.window, "window"),
-            mode,
+            mode: readMode,
             includeThinking: values.thinking === true,
             includeRawToolOutput: values.raw === true,
           }),
         );
         return;
-      }
       case "timeline":
         process.stdout.write(
           formatTimelineText(
@@ -201,12 +227,8 @@ function main(): void {
           ) + "\n",
         );
         return;
-      default:
-        fail(`unknown command "${command}". Run pi-memory --help.`);
     }
-  } finally {
-    db.close();
-  }
+  });
 }
 
 try {

@@ -110,6 +110,15 @@ test("bad CLI input fails with a message and exit code 1", (t) => {
   };
   assert.deepEqual(run("pin", "wish", "text").code, 1);
   assert.match(run("pin", "wish", "text").stderr, /decision, idea, deadend or note/);
+  assert.equal(run("search", "hello", "--scope", "dialoguee").code, 1);
+  assert.match(run("search", "hello", "--scope", "dialoguee").stderr, /--scope expects one of/);
   assert.match(run("sql", "DELETE FROM entries").stderr, /Only read-only/);
   assert.match(run("frobnicate").stderr, /unknown command/);
+});
+
+test("where prints the database location without creating or syncing a database", (t) => {
+  const { cwd, json } = sandbox(t);
+  const loc = json("where");
+  assert.equal(loc.dbPath, join(cwd, ".pi", "old-school-memory.sqlite"));
+  assert.equal(existsSync(loc.dbPath), false);
 });

@@ -1,5 +1,5 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 const DB_DIR = ".pi";
@@ -26,18 +26,32 @@ export function resolveDbPath(cwd: string, gitCommonDir: string | null): string 
   return nonGitDbPath(resolve(cwd));
 }
 
+function nonGitStopDirs(): Set<string> {
+  const dirs = new Set<string>();
+  for (const base of [homedir(), tmpdir()]) {
+    const resolved = resolve(base);
+    dirs.add(resolved);
+    try {
+      dirs.add(realpathSync(resolved));
+    } catch {
+      // Unresolvable base dir is already covered by resolve(base).
+    }
+  }
+  return dirs;
+}
+
 /**
  * Outside a git repository the database is anchored to a project directory. Pick
  * the nearest ancestor that already holds one, so starting Pi from a
  * subdirectory reuses the project database instead of creating a second,
- * disconnected index. Stops before `$HOME` so a project never adopts the
- * database that belongs to the home directory itself.
+ * disconnected index. Stops before `$HOME` and `os.tmpdir()` so a project never
+ * adopts a database belonging to the home or shared temp directory.
  */
 function nonGitDbPath(startDir: string): string {
-  const home = resolve(homedir());
+  const stopDirs = nonGitStopDirs();
   let dir = startDir;
   for (;;) {
-    if (dir === home) break;
+    if (stopDirs.has(dir)) break;
     const candidate = join(dir, DB_DIR, DB_FILE);
     if (existsSync(candidate)) return candidate;
     const parent = dirname(dir);

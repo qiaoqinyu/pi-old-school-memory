@@ -2,8 +2,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { MemoryStatements } from "./db.ts";
-import type { NoteKind } from "./types.ts";
+import { runInTransaction, type MemoryStatements } from "./db.ts";
+import { firstLine } from "./session-parser.ts";
+import { isNoteKind, type NoteKind } from "./types.ts";
 
 /**
  * Pi records its own notes in its session JSONL, which the index is rebuilt
@@ -29,12 +30,6 @@ export interface NoteRecord {
   gitBranch: string | null;
   cwd: string;
   files: string[];
-}
-
-const NOTE_KINDS: ReadonlySet<string> = new Set(["decision", "idea", "deadend", "note"]);
-
-export function isNoteKind(value: string): value is NoteKind {
-  return NOTE_KINDS.has(value);
 }
 
 export function appendNote(
@@ -96,6 +91,17 @@ export function ingestNoteLogs(
   stmts: MemoryStatements,
   logPaths: string[],
 ): number {
+  const parsedNotes: NoteRecord[] = [];
+  for (const path of logPaths) {
+    if (!existsSync(path)) continue;
+    for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const note = parseNoteLine(line);
+      if (note) parsedNotes.push(note);
+    }
+  }
+  if (parsedNotes.length === 0) return 0;
+
   const existing = new Set(
     (
       db
@@ -104,19 +110,18 @@ export function ingestNoteLogs(
     ).map((row) => row.milestone_id),
   );
 
-  let added = 0;
-  for (const path of logPaths) {
-    if (!existsSync(path)) continue;
-    for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const note = parseNoteLine(line);
-      if (!note) continue;
-      const milestoneId = `${NOTE_MILESTONE_PREFIX}${note.id}`;
-      if (existing.has(milestoneId)) continue;
-      existing.add(milestoneId);
+  const pending: Array<{ milestoneId: string; note: NoteRecord }> = [];
+  for (const note of parsedNotes) {
+    const milestoneId = `${NOTE_MILESTONE_PREFIX}${note.id}`;
+    if (existing.has(milestoneId)) continue;
+    existing.add(milestoneId);
+    pending.push({ milestoneId, note });
+  }
+  if (pending.length === 0) return 0;
 
-      const firstLine = note.text.split(/\r?\n/).find((l) => l.trim()) ?? note.text;
-      const title = `[${note.kind}] (${note.agent}) ${firstLine.trim().slice(0, 100)}`;
+  runInTransaction(db, () => {
+    for (const { milestoneId, note } of pending) {
+      const title = `[${note.kind}] (${note.agent}) ${firstLine(note.text, 100)}`;
       stmts.upsertMilestone.run(
         milestoneId,
         note.kind,
@@ -139,8 +144,8 @@ export function ingestNoteLogs(
         title,
         note.text,
       );
-      added++;
     }
-  }
-  return added;
+  });
+
+  return pending.length;
 }

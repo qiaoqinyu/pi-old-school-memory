@@ -1,22 +1,31 @@
+import type { DatabaseSync } from "node:sqlite";
 import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { MEMORY_DB_SCHEMA_SUMMARY, openMemoryDb } from "./db.ts";
+import { MEMORY_DB_SCHEMA_SUMMARY } from "./db.ts";
 import { readCurrentBranch, resolveProjectLocation } from "./git.ts";
 import {
   buildL0PromptContext,
+  formatTimelineText,
   getTimeline,
   insertPinNote,
   listSessions,
   readSessionEntries,
   runReadOnlySql,
   searchMemory,
-  formatTimelineText,
 } from "./queries.ts";
 import { MEMORY_NOTE_CUSTOM_TYPE } from "./session-parser.ts";
-import { syncProjectMemory } from "./sync.ts";
-import type { NoteKind, ProjectLocation, SearchScope, SyncStats } from "./types.ts";
+import { withSyncedMemoryDb } from "./sync.ts";
+import {
+  isNoteKind,
+  NOTE_KINDS,
+  SEARCH_SCOPES,
+  type NoteKind,
+  type ProjectLocation,
+  type SearchScope,
+  type SyncStats,
+} from "./types.ts";
 
 export interface MemoryExtensionOptions {
   agentDir?: string;
@@ -28,14 +37,28 @@ interface SessionState {
   l0Context: string;
 }
 
+/** Isolates the raw JSON Schema -> TypeBox parameter type boundary in one place. */
+function toolParameters(schema: Record<string, unknown>): never {
+  return schema as never;
+}
+
+function jsonToolResult<D>(payload: unknown, details: D) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+    details,
+  };
+}
+
+const NOTE_PREFIX_RE = new RegExp(`^(${NOTE_KINDS.join("|")})\\s*[:：]\\s*(.+)$`, "is");
+
 function parseNoteInput(raw: string): { kind: NoteKind; text: string } {
   const trimmed = raw.trim();
-  const match = /^(decision|idea|deadend|note)\s*[:：]\s*(.+)$/is.exec(trimmed);
+  const match = NOTE_PREFIX_RE.exec(trimmed);
   if (match) {
-    return {
-      kind: match[1]!.toLowerCase() as NoteKind,
-      text: match[2]!.trim(),
-    };
+    const candidate = match[1]!.toLowerCase();
+    if (isNoteKind(candidate)) {
+      return { kind: candidate, text: match[2]!.trim() };
+    }
   }
   return { kind: "note", text: trimmed };
 }
@@ -70,10 +93,22 @@ export function registerMemoryExtension(
 ): void {
   let state: SessionState | null = null;
 
-  const ensureSynced = (
+  const resolveLocation = (cwd: string, force = false): ProjectLocation => {
+    // Reuse the cached location, but re-check what can change mid-session: a plain
+    // directory may have been `git init`ed (one failing git call to find out), and
+    // a repository may have switched branches (one git call).
+    const cached =
+      state && state.cwd === cwd && !force ? state.location : null;
+    if (!cached) return resolveProjectLocation(cwd);
+    if (!cached.isGitRepo) return resolveProjectLocation(cwd);
+    return { ...cached, gitBranch: readCurrentBranch(cwd) ?? cached.gitBranch };
+  };
+
+  const withSyncedDb = <T>(
     ctx: Pick<ExtensionContext, "cwd" | "sessionManager">,
-    opts: { force?: boolean; refreshL0?: boolean } = {},
-  ): { location: ProjectLocation; stats: SyncStats } => {
+    opts: { force?: boolean; refreshL0?: boolean; location?: ProjectLocation },
+    fn: (db: DatabaseSync, location: ProjectLocation, stats: SyncStats) => T,
+  ): T => {
     const cwd = ctx.cwd;
     const extraSessionDirs: Array<{ cwd: string; sessionDir: string }> = [];
     const sessionDir = ctx.sessionManager?.getSessionDir?.();
@@ -81,42 +116,33 @@ export function registerMemoryExtension(
       extraSessionDirs.push({ cwd, sessionDir });
     }
 
-    // Reuse the cached location, but re-check what can change mid-session: a plain
-    // directory may have been `git init`ed (one failing git call to find out), and
-    // a repository may have switched branches (one git call).
-    const cached =
-      state && state.cwd === cwd && !opts.force ? state.location : null;
-    const location = !cached
-      ? resolveProjectLocation(cwd)
-      : cached.isGitRepo
-        ? { ...cached, gitBranch: readCurrentBranch(cwd) ?? cached.gitBranch }
-        : resolveProjectLocation(cwd);
-
-    const result = syncProjectMemory(
+    const location = opts.location ?? resolveLocation(cwd, opts.force);
+    return withSyncedMemoryDb(
       {
         cwd,
         agentDir: options.agentDir,
         extraSessionDirs,
         force: opts.force,
       },
+      (db, resolvedLocation, stats) => {
+        if (!state || state.cwd !== cwd || opts.refreshL0) {
+          const l0Context = buildL0PromptContext(db, resolvedLocation);
+          state = { cwd, location: resolvedLocation, l0Context };
+        } else {
+          // The L0 suffix stays fixed for prompt caching; only the location moves on.
+          state = { ...state, location: resolvedLocation };
+        }
+        return fn(db, resolvedLocation, stats);
+      },
       location,
     );
-
-    if (!state || state.cwd !== cwd || opts.refreshL0) {
-      const db = openMemoryDb(result.location.dbPath);
-      try {
-        const l0Context = buildL0PromptContext(db, result.location);
-        state = { cwd, location: result.location, l0Context };
-      } finally {
-        db.close();
-      }
-    } else {
-      // The L0 suffix stays fixed for prompt caching; only the location moves on.
-      state = { ...state, location: result.location };
-    }
-
-    return result;
   };
+
+  const ensureSynced = (
+    ctx: Pick<ExtensionContext, "cwd" | "sessionManager">,
+    opts: { force?: boolean; refreshL0?: boolean } = {},
+  ): { location: ProjectLocation; stats: SyncStats } =>
+    withSyncedDb(ctx, opts, (_db, location, stats) => ({ location, stats }));
 
   const ignoreErrors = (fn: () => void): void => {
     try {
@@ -132,35 +158,55 @@ export function registerMemoryExtension(
     text: string,
     files: string[] = [],
   ) => {
-    const { location } = ensureSynced(ctx);
+    const location = resolveLocation(ctx.cwd);
     const sessionId = ctx.sessionManager?.getSessionId?.() ?? null;
     const entryId = ctx.sessionManager?.getLeafId?.() ?? null;
     const gitBranch = location.gitBranch;
+    const trimmed = text.trim();
 
     // Persist durably in Pi's immutable JSONL event log (L2)
     pi.appendEntry(MEMORY_NOTE_CUSTOM_TYPE, {
       kind,
-      text,
+      text: trimmed,
       targetEntryId: entryId,
       gitBranch,
       files,
     });
 
-    // Immediately index into SQLite (L1) so it is searchable in the same turn
-    const db = openMemoryDb(location.dbPath);
-    try {
-      const pinned = insertPinNote(db, {
+    // Sync immediately so flushed JSONL notes are indexed under their real entry
+    // milestone id; fall back to an immediate SQLite insert only when the
+    // session log has not been flushed to disk yet.
+    const pinned = withSyncedDb(ctx, { location }, (db, _loc, stats) => {
+      if (sessionId && stats.sessionsSynced > 0) {
+        const indexed = db
+          .prepare(
+            `SELECT milestone_id, timestamp FROM milestones
+             WHERE session_id = ? AND kind = ? AND summary = ?
+               AND (entry_id = ? OR ? IS NULL)
+             ORDER BY timestamp DESC
+             LIMIT 1`,
+          )
+          .get(sessionId, kind, trimmed, entryId, entryId) as
+          | { milestone_id: string; timestamp: string }
+          | undefined;
+        if (indexed) {
+          return {
+            milestoneId: indexed.milestone_id,
+            timestamp: indexed.timestamp,
+          };
+        }
+      }
+      return insertPinNote(db, {
         sessionId,
         entryId,
         kind,
-        text,
+        text: trimmed,
         gitBranch,
         files,
       });
-      return { sessionId, entryId, pinned };
-    } finally {
-      db.close();
-    }
+    });
+
+    return { sessionId, entryId, pinned };
   };
 
   // --- Lifecycle hooks ---
@@ -214,7 +260,7 @@ export function registerMemoryExtension(
     label: "Memory: List Sessions",
     description:
       "List indexed Pi sessions across all worktrees of the current project, with dates, branches, turn/branch counts, touched files, and milestone counts. Use this first to survey project history.",
-    parameters: {
+    parameters: toolParameters({
       type: "object",
       properties: {
         branch: {
@@ -239,7 +285,7 @@ export function registerMemoryExtension(
         },
       },
       additionalProperties: false,
-    } as never,
+    }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const p = (params ?? {}) as {
         branch?: string;
@@ -248,26 +294,13 @@ export function registerMemoryExtension(
         until?: string;
         limit?: number;
       };
-      const { location } = ensureSynced(ctx);
-      const db = openMemoryDb(location.dbPath);
-      try {
+      return withSyncedDb(ctx, {}, (db, location) => {
         const sessions = listSessions(db, p);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                { dbPath: location.dbPath, count: sessions.length, sessions },
-                null,
-                2,
-              ),
-            },
-          ],
-          details: { count: sessions.length, dbPath: location.dbPath },
-        };
-      } finally {
-        db.close();
-      }
+        return jsonToolResult(
+          { dbPath: location.dbPath, count: sessions.length, sessions },
+          { count: sessions.length, dbPath: location.dbPath },
+        );
+      });
     },
   });
 
@@ -276,7 +309,7 @@ export function registerMemoryExtension(
     label: "Memory: Search",
     description:
       "Full-text search (SQLite FTS5 trigram + short-term fallback for 1-2 char CJK/English queries) across all project sessions, abandoned branches, compaction/branch summaries, pinned notes, tool errors, and git commits. Returns high-scent snippets with sessionId and entryId for follow-up `memory_read`.",
-    parameters: {
+    parameters: toolParameters({
       type: "object",
       properties: {
         query: {
@@ -285,7 +318,7 @@ export function registerMemoryExtension(
         },
         scope: {
           type: "string",
-          enum: ["all", "dialogue", "thinking", "tool", "summary", "note", "git"],
+          enum: [...SEARCH_SCOPES],
           description:
             "Filter search scope (default 'all'). Use 'dialogue' for conversation, 'summary' for compaction/abandoned-branch summaries, 'note' for pinned decisions/ideas, 'git' for commit history, 'tool' for touched files and tool errors.",
         },
@@ -313,7 +346,7 @@ export function registerMemoryExtension(
       },
       required: ["query"],
       additionalProperties: false,
-    } as never,
+    }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const p = (params ?? {}) as {
         query: string;
@@ -324,9 +357,7 @@ export function registerMemoryExtension(
         until?: string;
         limit?: number;
       };
-      const { location } = ensureSynced(ctx);
-      const db = openMemoryDb(location.dbPath);
-      try {
+      return withSyncedDb(ctx, {}, (db) => {
         const hits = searchMemory(db, {
           query: p.query,
           scope: p.scope,
@@ -336,22 +367,11 @@ export function registerMemoryExtension(
           until: p.until,
           limit: p.limit,
         });
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                { query: p.query, count: hits.length, hits },
-                null,
-                2,
-              ),
-            },
-          ],
-          details: { count: hits.length },
-        };
-      } finally {
-        db.close();
-      }
+        return jsonToolResult(
+          { query: p.query, count: hits.length, hits },
+          { count: hits.length },
+        );
+      });
     },
   });
 
@@ -360,7 +380,7 @@ export function registerMemoryExtension(
     label: "Memory: Read Session",
     description:
       "Read verbatim entries from a specific Pi session around an `entry_id` or `from_seq`..`to_seq` range. Supports `mode='window'` (chronological neighbors) or `mode='branch'` (walk parentId chain to inspect an exact active or abandoned branch).",
-    parameters: {
+    parameters: toolParameters({
       type: "object",
       properties: {
         session_id: {
@@ -401,7 +421,7 @@ export function registerMemoryExtension(
       },
       required: ["session_id"],
       additionalProperties: false,
-    } as never,
+    }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const p = (params ?? {}) as {
         session_id: string;
@@ -413,9 +433,7 @@ export function registerMemoryExtension(
         include_thinking?: boolean;
         include_raw_tool_output?: boolean;
       };
-      const { location } = ensureSynced(ctx);
-      const db = openMemoryDb(location.dbPath);
-      try {
+      return withSyncedDb(ctx, {}, (db) => {
         const result = readSessionEntries(db, {
           sessionId: p.session_id,
           entryId: p.entry_id,
@@ -426,19 +444,14 @@ export function registerMemoryExtension(
           includeThinking: p.include_thinking,
           includeRawToolOutput: p.include_raw_tool_output,
         });
-        return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-          details: {
-            sessionId: result.sessionId,
-            returned: result.entries.length,
-            totalEntries: result.totalEntries,
-            range: result.range,
-            truncated: result.truncated,
-          },
-        };
-      } finally {
-        db.close();
-      }
+        return jsonToolResult(result, {
+          sessionId: result.sessionId,
+          returned: result.entries.length,
+          totalEntries: result.totalEntries,
+          range: result.range,
+          truncated: result.truncated,
+        });
+      });
     },
   });
 
@@ -446,7 +459,7 @@ export function registerMemoryExtension(
     name: "memory_sql",
     label: "Memory: Read-Only SQL",
     description: `Run a read-only SQLite SELECT query against the project memory database for custom timelines, cross-branch comparisons, or aggregations.\n\n${MEMORY_DB_SCHEMA_SUMMARY}`,
-    parameters: {
+    parameters: toolParameters({
       type: "object",
       properties: {
         sql: {
@@ -460,28 +473,19 @@ export function registerMemoryExtension(
       },
       required: ["sql"],
       additionalProperties: false,
-    } as never,
+    }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const p = (params ?? {}) as { sql: string; max_rows?: number };
       const { location } = ensureSynced(ctx);
       const result = runReadOnlySql(location.dbPath, p.sql, p.max_rows ?? 100);
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(
-              {
-                rowCount: result.rows.length,
-                truncated: result.truncated,
-                rows: result.rows,
-              },
-              null,
-              2,
-            ),
-          },
-        ],
-        details: { rowCount: result.rows.length, truncated: result.truncated },
-      };
+      return jsonToolResult(
+        {
+          rowCount: result.rows.length,
+          truncated: result.truncated,
+          rows: result.rows,
+        },
+        { rowCount: result.rows.length, truncated: result.truncated },
+      );
     },
   });
 
@@ -490,12 +494,12 @@ export function registerMemoryExtension(
     label: "Memory: Pin Decision/Idea",
     description:
       "Attach a concise high-scent note (decision, idea, deadend, or general note) anchored to the current session entry so future article/report writing can locate this exact turning point in one hop.",
-    parameters: {
+    parameters: toolParameters({
       type: "object",
       properties: {
         kind: {
           type: "string",
-          enum: ["decision", "idea", "deadend", "note"],
+          enum: [...NOTE_KINDS],
           description: "Category of milestone note (default 'decision').",
         },
         text: {
@@ -510,7 +514,7 @@ export function registerMemoryExtension(
       },
       required: ["text"],
       additionalProperties: false,
-    } as never,
+    }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const p = (params ?? {}) as {
         kind?: NoteKind;
@@ -524,26 +528,17 @@ export function registerMemoryExtension(
       }
 
       const { sessionId, entryId, pinned } = pinNote(ctx, kind, text, p.files ?? []);
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(
-              {
-                pinned: true,
-                kind,
-                sessionId,
-                entryId,
-                milestoneId: pinned.milestoneId,
-                timestamp: pinned.timestamp,
-              },
-              null,
-              2,
-            ),
-          },
-        ],
-        details: { kind, milestoneId: pinned.milestoneId },
-      };
+      return jsonToolResult(
+        {
+          pinned: true,
+          kind,
+          sessionId,
+          entryId,
+          milestoneId: pinned.milestoneId,
+          timestamp: pinned.timestamp,
+        },
+        { kind, milestoneId: pinned.milestoneId },
+      );
     },
   });
 
@@ -593,22 +588,17 @@ export function registerMemoryExtension(
         }
       }
 
-      const { location } = ensureSynced(ctx);
-      const db = openMemoryDb(location.dbPath);
-      try {
-        const items = getTimeline(db, { limit, includeGit, branch });
-        const rendered = formatTimelineText(location, items);
-        pi.sendMessage(
-          {
-            customType: "pi-old-school-memory:timeline",
-            content: rendered,
-            display: true,
-          },
-          { triggerTurn: false },
-        );
-      } finally {
-        db.close();
-      }
+      const rendered = withSyncedDb(ctx, {}, (db, location) =>
+        formatTimelineText(location, getTimeline(db, { limit, includeGit, branch })),
+      );
+      pi.sendMessage(
+        {
+          customType: "pi-old-school-memory:timeline",
+          content: rendered,
+          display: true,
+        },
+        { triggerTurn: false },
+      );
     },
   });
 

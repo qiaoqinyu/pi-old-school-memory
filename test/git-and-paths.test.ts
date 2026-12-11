@@ -180,6 +180,30 @@ test("the walk-up stops before $HOME", (t) => {
   );
 });
 
+test("the walk-up stops before os.tmpdir()", (t) => {
+  const fakeTmp = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-tmp-")));
+  const projectDir = join(fakeTmp, "proj");
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(join(fakeTmp, ".pi"), { recursive: true });
+  writeFileSync(join(fakeTmp, ".pi", "old-school-memory.sqlite"), "");
+
+  const previousTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = fakeTmp;
+  t.after(() => {
+    if (previousTmpdir === undefined) {
+      delete process.env.TMPDIR;
+    } else {
+      process.env.TMPDIR = previousTmpdir;
+    }
+    rmSync(fakeTmp, { recursive: true, force: true });
+  });
+
+  assert.equal(
+    resolveProjectLocation(projectDir).dbPath,
+    join(projectDir, ".pi", "old-school-memory.sqlite"),
+  );
+});
+
 test("the fallback database is ignored by git, once and only once", (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-ignore-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));

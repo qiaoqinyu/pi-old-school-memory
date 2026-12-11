@@ -296,3 +296,139 @@ test("a mid-session git init and branch switch are picked up without a restart",
   await tools.get("memory_pin")!.execute("id", { text: "branch check" }, undefined, undefined, ctx);
   assert.equal(appended.at(-1)!.data.gitBranch, "exp/v2");
 });
+
+test("branch mode fails on unknown entry_id, reports truncation, and breaks parent cycles", (t) => {
+  const { cwd, file, sync } = project(t, "pi-mem-r2-branch-");
+  writeFileSync(
+    file,
+    line({ type: "session", id: "s", timestamp: "2026-12-12T08:00:00Z", cwd }) +
+      line(user("u1", null, "first", "2026-12-12T08:01:00Z")) +
+      line(user("u2", "u1", "second", "2026-12-12T08:02:00Z")) +
+      line(user("u3", "u2", "third", "2026-12-12T08:03:00Z")) +
+      line(user("u4", "u3", "fourth", "2026-12-12T08:04:00Z")),
+  );
+  const { location } = sync();
+  const db = openMemoryDb(location.dbPath);
+  t.after(() => db.close());
+
+  assert.throws(
+    () => readSessionEntries(db, { sessionId: "s", entryId: "missing", mode: "branch" }),
+    /not found/,
+  );
+
+  // window=1 -> maxAncestors=2, leaving u2 and u1 truncated.
+  const clipped = readSessionEntries(db, { sessionId: "s", entryId: "u4", mode: "branch", window: 1 });
+  assert.equal(clipped.truncated, true);
+  assert.deepEqual(clipped.entries.map((e) => e.entryId), ["u3", "u4"]);
+
+  // Introduce a parent cycle in stored rows; recursive traversal must still terminate without duplicates.
+  db.prepare("UPDATE entries SET parent_id = 'u2' WHERE session_id = 's' AND entry_id = 'u1'").run();
+  const cyclic = readSessionEntries(db, { sessionId: "s", entryId: "u2", mode: "branch", window: 5 });
+  assert.equal(cyclic.truncated, false);
+  assert.deepEqual(cyclic.entries.map((e) => e.entryId), ["u1", "u2"]);
+});
+
+test("memory_pin reuses the flushed session entry milestone id instead of creating a throwaway pin row", async (t) => {
+  const { cwd, agentDir, file } = project(t, "pi-mem-r2-pin-flush-");
+  writeFileSync(
+    file,
+    line({ type: "session", id: "s-live", timestamp: "2026-12-12T08:00:00Z", cwd }) +
+      line(user("u1", null, "root message", "2026-12-12T08:01:00Z")),
+  );
+
+  const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }> }> }>();
+  registerMemoryExtension(
+    {
+      on: () => {},
+      registerTool: (tool: { name: string }) => tools.set(tool.name, tool as never),
+      registerCommand: () => {},
+      appendEntry: (customType: string, data: unknown) => {
+        appendFileSync(
+          file,
+          line({
+            type: "custom",
+            id: "note-entry-1",
+            parentId: "u1",
+            timestamp: "2026-12-12T08:02:00Z",
+            customType,
+            data,
+          }),
+        );
+      },
+      sendMessage: () => {},
+      sendUserMessage: () => {},
+    } as never,
+    { agentDir },
+  );
+
+  const ctx = {
+    cwd,
+    hasUI: false,
+    ui: { notify: () => {} },
+    sessionManager: {
+      getSessionId: () => "s-live",
+      getLeafId: () => "u1",
+      getSessionDir: () => getPiSessionDir(cwd, agentDir),
+    },
+  };
+
+  const res = await tools.get("memory_pin")!.execute(
+    "tc-pin",
+    { kind: "decision", text: "FLUSHED_PIN_CHECK keep real id" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const payload = JSON.parse(res.content[0]!.text) as { milestoneId: string };
+  assert.equal(payload.milestoneId, "entry:s-live:note-entry-1");
+
+  const searchRes = await tools.get("memory_search")!.execute(
+    "tc-search",
+    { query: "FLUSHED_PIN_CHECK", scope: "note" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const searchPayload = JSON.parse(searchRes.content[0]!.text) as {
+    count: number;
+    hits: Array<{ docId: string }>;
+  };
+  assert.equal(searchPayload.count, 1);
+  assert.equal(searchPayload.hits[0]!.docId, "milestone:entry:s-live:note-entry-1");
+});
+
+test("steady-state sync does not mutate worktrees or duplicate notes, and force preserves standalone notes", (t) => {
+  const { cwd, agentDir, file, sync } = project(t, "pi-mem-r2-steady-");
+  writeFileSync(
+    file,
+    line({ type: "session", id: "s", timestamp: "2026-12-12T08:00:00Z", cwd }) +
+      line(user("u1", null, "steady state topic", "2026-12-12T08:01:00Z")),
+  );
+  const { location } = sync();
+  const db = openMemoryDb(location.dbPath);
+  t.after(() => db.close());
+
+  const firstSeen = (
+    db.prepare("SELECT last_seen_at FROM worktrees WHERE cwd = ?").get(cwd) as { last_seen_at: string }
+  ).last_seen_at;
+  // Re-syncing with no changes must not open a worktrees write transaction.
+  sync();
+  const secondSeen = (
+    db.prepare("SELECT last_seen_at FROM worktrees WHERE cwd = ?").get(cwd) as { last_seen_at: string }
+  ).last_seen_at;
+  assert.equal(secondSeen, firstSeen);
+
+  // Forced rebuild keeps standalone notes while rebuilding session rows cleanly.
+  db.prepare(
+    `INSERT INTO milestones (milestone_id, kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary, files_json)
+     VALUES ('agent-note:keep-me', 'note', '2026-12-12T08:05:00Z', NULL, NULL, NULL, NULL, '[note] (cli) KEEP_STANDALONE', 'KEEP_STANDALONE', '[]')`,
+  ).run();
+  db.prepare(
+    `INSERT INTO memory_fts (doc_id, scope, session_id, entry_id, timestamp, is_active_branch, title, body)
+     VALUES ('milestone:agent-note:keep-me', 'note', '', '', '2026-12-12T08:05:00Z', '1', '[note] (cli) KEEP_STANDALONE', 'KEEP_STANDALONE')`,
+  ).run();
+
+  sync(true);
+  assert.equal(searchMemory(db, { query: "KEEP_STANDALONE", scope: "note" }).length, 1);
+  assert.equal(searchMemory(db, { query: "steady state topic", scope: "dialogue" }).length, 1);
+});

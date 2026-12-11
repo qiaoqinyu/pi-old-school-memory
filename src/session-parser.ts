@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import type {
-  NoteKind,
-  ParsedMilestone,
-  ParsedSessionEntry,
-  ParsedSessionFile,
+import {
+  isNoteKind,
+  type NoteKind,
+  type ParsedMilestone,
+  type ParsedSessionEntry,
+  type ParsedSessionFile,
 } from "./types.ts";
 
 export const MEMORY_NOTE_CUSTOM_TYPE = "pi-old-school-memory:note";
@@ -40,7 +41,7 @@ function truncateText(text: string, maxLen: number): string {
   return `${cleaned.slice(0, maxLen - 1)}…`;
 }
 
-function firstLine(text: string, maxLen = 140): string {
+export function firstLine(text: string, maxLen = 140): string {
   const line = text
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -48,7 +49,7 @@ function firstLine(text: string, maxLen = 140): string {
   return truncateText(line ?? "", maxLen);
 }
 
-function extractTextFromContent(content: unknown): {
+export function extractTextFromContent(content: unknown): {
   text: string;
   thinking: string;
   toolNames: string[];
@@ -143,12 +144,10 @@ function extractFilesFromDetails(details: unknown): string[] {
   return Array.from(new Set(files));
 }
 
-function normalizeNoteKind(raw: unknown): NoteKind {
-  if (raw === "decision" || raw === "idea" || raw === "deadend") {
-    return raw;
-  }
-  return "note";
-}
+const SUMMARY_TITLE_PREFIX: Record<"compaction" | "branch_summary", string> = {
+  compaction: "Compaction",
+  branch_summary: "Abandoned branch",
+};
 
 function deriveSessionIdFromPath(filePath: string): string {
   const base = basename(filePath, ".jsonl");
@@ -314,38 +313,20 @@ export function parseSessionJsonlContent(
         const extracted = extractTextFromContent(msg.content);
         textContent = extracted.text;
       }
-    } else if (entryType === "compaction") {
+    } else if (entryType === "compaction" || entryType === "branch_summary") {
       role = "summary";
       textContent = typeof rec.summary === "string" ? rec.summary.trim() : "";
       targetFiles = extractFilesFromDetails(rec.details);
       if (textContent) {
         milestones.push({
           milestoneId: `entry:${sessionId}:${entryId}`,
-          kind: "compaction",
+          kind: entryType,
           timestamp: timestamp ?? startedAt ?? "",
           sessionId,
           entryId,
           gitBranch,
           commitSha: null,
-          title: `Compaction: ${firstLine(textContent, 100)}`,
-          summary: textContent,
-          files: targetFiles,
-        });
-      }
-    } else if (entryType === "branch_summary") {
-      role = "summary";
-      textContent = typeof rec.summary === "string" ? rec.summary.trim() : "";
-      targetFiles = extractFilesFromDetails(rec.details);
-      if (textContent) {
-        milestones.push({
-          milestoneId: `entry:${sessionId}:${entryId}`,
-          kind: "branch_summary",
-          timestamp: timestamp ?? startedAt ?? "",
-          sessionId,
-          entryId,
-          gitBranch,
-          commitSha: null,
-          title: `Abandoned branch: ${firstLine(textContent, 100)}`,
+          title: `${SUMMARY_TITLE_PREFIX[entryType]}: ${firstLine(textContent, 100)}`,
           summary: textContent,
           files: targetFiles,
         });
@@ -382,7 +363,10 @@ export function parseSessionJsonlContent(
           ? (rec.data as Record<string, unknown>)
           : {};
       const noteText = typeof data.text === "string" ? data.text.trim() : "";
-      const noteKind = normalizeNoteKind(data.kind);
+      const noteKind: NoteKind =
+        typeof data.kind === "string" && isNoteKind(data.kind)
+          ? data.kind
+          : "note";
       const targetEntryId =
         typeof data.targetEntryId === "string" && data.targetEntryId
           ? data.targetEntryId

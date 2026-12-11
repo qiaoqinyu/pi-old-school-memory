@@ -1,4 +1,11 @@
-export type NoteKind = "decision" | "idea" | "deadend" | "note";
+export const NOTE_KINDS = ["decision", "idea", "deadend", "note"] as const;
+export type NoteKind = (typeof NOTE_KINDS)[number];
+
+const NOTE_KIND_SET: ReadonlySet<string> = new Set(NOTE_KINDS);
+
+export function isNoteKind(value: string): value is NoteKind {
+  return NOTE_KIND_SET.has(value);
+}
 
 export type MilestoneKind =
   | NoteKind
@@ -7,14 +14,22 @@ export type MilestoneKind =
   | "label"
   | "git_commit";
 
-export type SearchScope =
-  | "dialogue"
-  | "thinking"
-  | "tool"
-  | "summary"
-  | "note"
-  | "git"
-  | "all";
+export const SEARCH_SCOPES = [
+  "dialogue",
+  "thinking",
+  "tool",
+  "summary",
+  "note",
+  "git",
+  "all",
+] as const;
+export type SearchScope = (typeof SEARCH_SCOPES)[number];
+
+const SEARCH_SCOPE_SET: ReadonlySet<string> = new Set(SEARCH_SCOPES);
+
+export function isSearchScope(value: string): value is SearchScope {
+  return SEARCH_SCOPE_SET.has(value);
+}
 
 export interface ProjectLocation {
   cwd: string;
