@@ -10,7 +10,7 @@ import {
   type MemoryStatements,
 } from "./db.ts";
 import { firstLine } from "./session-parser.ts";
-import { isNoteKind, type NoteKind } from "./types.ts";
+import { isNoteKind, isNoteStatus, type NoteKind, type NoteStatus } from "./types.ts";
 
 /**
  * Pi records its own notes in its session JSONL, which the index is rebuilt
@@ -36,17 +36,25 @@ export interface NoteRecord {
   gitBranch: string | null;
   cwd: string;
   files: string[];
+  commitSha?: string | null;
+  supersedes?: string | null;
+  status?: NoteStatus;
 }
 
 export function appendNote(
   dbPath: string,
   note: Omit<NoteRecord, "type" | "id" | "timestamp">,
 ): NoteRecord {
+  const normalizedSupersedes =
+    typeof note.supersedes === "string" && note.supersedes.trim()
+      ? note.supersedes.trim().replace(/^milestone:/, "") || null
+      : null;
   const record: NoteRecord = {
     type: "note",
     id: randomUUID(),
     timestamp: new Date().toISOString(),
     ...note,
+    ...(normalizedSupersedes !== null ? { supersedes: normalizedSupersedes } : {}),
   };
   const path = notesLogPath(dbPath);
   mkdirSync(dirname(path), { recursive: true });
@@ -71,6 +79,18 @@ function parseNoteLine(line: string): NoteRecord | null {
   ) {
     return null;
   }
+  const commitSha =
+    typeof value.commitSha === "string" && value.commitSha.trim()
+      ? value.commitSha.trim()
+      : null;
+  const supersedes =
+    typeof value.supersedes === "string" && value.supersedes.trim()
+      ? value.supersedes.trim().replace(/^milestone:/, "") || null
+      : null;
+  const status: NoteStatus =
+    typeof value.status === "string" && isNoteStatus(value.status)
+      ? value.status
+      : "active";
   return {
     type: "note",
     id: value.id,
@@ -87,6 +107,9 @@ function parseNoteLine(line: string): NoteRecord | null {
     files: Array.isArray(value.files)
       ? value.files.filter((file): file is string => typeof file === "string")
       : [],
+    commitSha,
+    supersedes,
+    status,
   };
 }
 
@@ -152,6 +175,7 @@ export function ingestNoteLogs(
     for (const { milestoneId, note } of pending) {
       const title = `[${note.kind}] (${note.agent}) ${firstLine(note.text, 100)}`;
       const filesJson = JSON.stringify(note.files);
+      const status: NoteStatus = note.status ?? "active";
       stmts.upsertMilestone.run(
         milestoneId,
         note.kind,
@@ -159,10 +183,12 @@ export function ingestNoteLogs(
         null,
         null,
         note.gitBranch,
-        null,
+        note.commitSha ?? null,
         title,
         note.text,
         filesJson,
+        status,
+        note.supersedes ?? null,
       );
       upsertFtsDoc(stmts, {
         docId: `milestone:${milestoneId}`,
@@ -177,6 +203,7 @@ export function ingestNoteLogs(
         filesJson,
         title,
         body: note.text,
+        status,
       });
     }
     for (const sig of sigsToSave) {

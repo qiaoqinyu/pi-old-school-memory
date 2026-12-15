@@ -9,6 +9,7 @@ import {
   getMeta,
   openMemoryDb,
   prepareMemoryStatements,
+  reconcileSupersessions,
   runInTransaction,
   setMeta,
   upsertFtsDoc,
@@ -221,6 +222,7 @@ function writeMilestone(
 ): void {
   const msBranch = ms.gitBranch ?? effectiveBranch;
   const filesJson = JSON.stringify(ms.files);
+  const status = ms.status ?? "active";
   stmts.upsertMilestone.run(
     ms.milestoneId,
     ms.kind,
@@ -232,6 +234,8 @@ function writeMilestone(
     ms.title,
     ms.summary,
     filesJson,
+    status,
+    ms.supersedesId ?? null,
   );
 
   upsertFtsDoc(stmts, {
@@ -250,7 +254,30 @@ function writeMilestone(
     filesJson,
     title: ms.title,
     body: ms.summary,
+    status,
   });
+}
+
+/**
+ * When a flushed session note arrives, remove any obsolete `pin:standalone:...`
+ * fallback row (`session_id IS NULL`) matching `(kind, summary)` so notes pinned
+ * before a sessionId existed never duplicate once flushed.
+ */
+function removeObsoleteStandalonePins(
+  stmts: MemoryStatements,
+  milestones: ReadonlyArray<ParsedMilestone>,
+): void {
+  for (const ms of milestones) {
+    if (!isNoteKind(ms.kind)) continue;
+    const standalonePins = stmts.selectStandalonePinMilestones.all(
+      ms.kind,
+      ms.summary,
+    ) as Array<{ milestone_id: string }>;
+    for (const pin of standalonePins) {
+      stmts.deleteMilestoneById.run(pin.milestone_id);
+      deleteFtsByDocId(stmts, `milestone:${pin.milestone_id}`);
+    }
+  }
 }
 
 // SQLite caps bound parameters per statement; a large /tree switch must not exceed it.
@@ -486,6 +513,7 @@ function applySessionTailIntoDb(
         stmts.deleteMilestoneById.run(pin.milestone_id);
         deleteFtsByDocId(stmts, `milestone:${pin.milestone_id}`);
       }
+      removeObsoleteStandalonePins(stmts, tail.milestones);
     }
 
     for (const ms of tail.milestones) {
@@ -588,6 +616,8 @@ function indexFullSessionIntoDb(
     writeEntry(stmts, ctx, entry);
   }
 
+  removeObsoleteStandalonePins(stmts, parsed.milestones);
+
   for (const ms of parsed.milestones) {
     writeMilestone(stmts, ms, parsed.sessionId, effectiveBranch, seqByEntryId);
   }
@@ -675,6 +705,8 @@ function indexGitCommitsIntoDb(
       title,
       summary,
       filesJson,
+      "active",
+      null,
     );
 
     upsertFtsDoc(stmts, {
@@ -988,6 +1020,10 @@ function syncProjectMemoryOnDb(
       }
     });
   }
+
+  // Reconcile note supersession across sessions and external note logs.
+  // Only opens a write transaction when rows actually need flipping.
+  reconcileSupersessions(db);
 
   // 4. Incrementally sync git commits when refs change
   let gitCommitsSynced = 0;

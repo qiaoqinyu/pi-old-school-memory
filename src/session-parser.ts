@@ -3,7 +3,9 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs"
 import { basename } from "node:path";
 import {
   isNoteKind,
+  isNoteStatus,
   type NoteKind,
+  type NoteStatus,
   type ParsedMilestone,
   type ParsedSessionEntry,
   type ParsedSessionFile,
@@ -485,6 +487,18 @@ function normalizeScannedRecord(params: {
     const noteFiles = Array.isArray(data.files)
       ? data.files.filter((f): f is string => typeof f === "string")
       : [];
+    const noteCommitSha =
+      typeof data.commitSha === "string" && data.commitSha.trim()
+        ? data.commitSha.trim()
+        : null;
+    const noteSupersedes =
+      typeof data.supersedes === "string" && data.supersedes.trim()
+        ? data.supersedes.trim().replace(/^milestone:/, "") || null
+        : null;
+    const noteStatus: NoteStatus =
+      typeof data.status === "string" && isNoteStatus(data.status)
+        ? data.status
+        : "active";
     textContent = noteText;
     targetFiles = noteFiles;
     if (noteText) {
@@ -495,10 +509,12 @@ function normalizeScannedRecord(params: {
         sessionId,
         entryId: targetEntryId,
         gitBranch: noteBranch,
-        commitSha: null,
+        commitSha: noteCommitSha,
         title: `[${noteKind}] ${firstLine(noteText, 100)}`,
         summary: noteText,
         files: noteFiles,
+        status: noteStatus,
+        supersedesId: noteSupersedes,
       };
     }
   }

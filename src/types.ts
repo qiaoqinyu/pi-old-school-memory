@@ -7,6 +7,15 @@ export function isNoteKind(value: string): value is NoteKind {
   return NOTE_KIND_SET.has(value);
 }
 
+export const NOTE_STATUSES = ["active", "superseded", "resolved"] as const;
+export type NoteStatus = (typeof NOTE_STATUSES)[number];
+
+const NOTE_STATUS_SET: ReadonlySet<string> = new Set(NOTE_STATUSES);
+
+export function isNoteStatus(value: string): value is NoteStatus {
+  return NOTE_STATUS_SET.has(value);
+}
+
 export type MilestoneKind =
   | NoteKind
   | "compaction"
@@ -72,6 +81,8 @@ export interface ParsedMilestone {
   title: string;
   summary: string;
   files: string[];
+  status?: NoteStatus;
+  supersedesId?: string | null;
 }
 
 export interface ParsedSessionFile {

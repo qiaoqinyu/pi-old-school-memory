@@ -10,8 +10,8 @@
  */
 import { parseArgs } from "node:util";
 import { MEMORY_DB_SCHEMA_SUMMARY } from "../src/db.ts";
-import { resolveProjectLocation } from "../src/git.ts";
-import { appendNote } from "../src/notes.ts";
+import { readHeadSha, resolveProjectLocation } from "../src/git.ts";
+import { appendNote, NOTE_MILESTONE_PREFIX } from "../src/notes.ts";
 import { ensureDatabaseIgnored } from "../src/paths.ts";
 import {
   formatTimelineText,
@@ -22,7 +22,13 @@ import {
   searchMemory,
 } from "../src/queries.ts";
 import { syncProjectMemory, withSyncedMemoryDb } from "../src/sync.ts";
-import { isNoteKind, isSearchScope, SEARCH_SCOPES, type SearchScope } from "../src/types.ts";
+import {
+  isNoteKind,
+  isSearchScope,
+  SEARCH_SCOPES,
+  type NoteStatus,
+  type SearchScope,
+} from "../src/types.ts";
 
 const USAGE = `pi-memory: search and write the shared project memory of Pi sessions, agent notes and git history.
 
@@ -33,7 +39,7 @@ Read
   sessions [--branch B] [--file F] [--since D] [--until D] [--limit N]
   search <query...> [--queries "q1|q2"] [--q Q ...] [--scope S] [--session ID]
                     [--branch B] [--file F] [--since D] [--until D]
-                    [--include-thinking] [--active-only] [--limit N]
+                    [--include-thinking] [--active-only] [--active-notes-only] [--limit N]
                     scope: all|dialogue|thinking|tool|summary|note|git
   read <session-id> [--entry ID] [--from N] [--to N] [--window N]
                     [--mode window|branch] [--thinking] [--raw]
@@ -43,6 +49,7 @@ Read
 
 Write
   pin <decision|idea|deadend|note> <text...> [--agent NAME] [--files a,b]
+                                         [--supersedes ID] [--status active|resolved]
                                          record a note every agent can find later
   sync [--force]                         re-index now (--force rebuilds and compacts)
 
@@ -79,6 +86,7 @@ function main(): void {
       q: { type: "string", multiple: true },
       "include-thinking": { type: "boolean" },
       "active-only": { type: "boolean" },
+      "active-notes-only": { type: "boolean" },
       entry: { type: "string" },
       from: { type: "string" },
       to: { type: "string" },
@@ -90,6 +98,8 @@ function main(): void {
       "no-git": { type: "boolean" },
       agent: { type: "string" },
       files: { type: "string" },
+      supersedes: { type: "string" },
+      status: { type: "string" },
       force: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -115,10 +125,20 @@ function main(): void {
     if (!kind || !isNoteKind(kind)) fail("pin needs a kind: decision, idea, deadend or note");
     const text = words.join(" ").trim();
     if (!text) fail("pin needs the note text");
+    let status: NoteStatus = "active";
+    if (values.status !== undefined) {
+      if (values.status !== "active" && values.status !== "resolved") {
+        fail("--status expects active or resolved");
+      }
+      status = values.status;
+    }
+    const supersedes =
+      values.supersedes?.trim().replace(/^milestone:/, "") || null;
     const location = resolveProjectLocation(process.cwd());
     if (!location.isGitRepo) {
       ensureDatabaseIgnored(location.dbPath);
     }
+    const commitSha = location.isGitRepo ? readHeadSha(location.cwd) : null;
     const note = appendNote(location.dbPath, {
       kind,
       text,
@@ -126,10 +146,23 @@ function main(): void {
       gitBranch: location.gitBranch,
       cwd: location.cwd,
       files: values.files ? values.files.split(",").map((f) => f.trim()).filter(Boolean) : [],
+      commitSha,
+      ...(supersedes ? { supersedes } : {}),
+      status,
     });
     // Index it now so the next search, from any agent, finds it.
     syncProjectMemory({ cwd: process.cwd() }, location);
-    print({ pinned: true, id: note.id, kind: note.kind, agent: note.agent, timestamp: note.timestamp });
+    print({
+      pinned: true,
+      id: note.id,
+      milestoneId: `${NOTE_MILESTONE_PREFIX}${note.id}`,
+      kind: note.kind,
+      status,
+      commitSha,
+      ...(supersedes ? { supersedes } : {}),
+      agent: note.agent,
+      timestamp: note.timestamp,
+    });
     return;
   }
   if (command === "sync") {
@@ -220,6 +253,7 @@ function main(): void {
             until: values.until,
             includeThinking: values["include-thinking"] === true,
             includeAbandonedBranches: values["active-only"] !== true,
+            activeNotesOnly: values["active-notes-only"] === true,
             limit: toInt(values.limit, "limit"),
           }),
         );

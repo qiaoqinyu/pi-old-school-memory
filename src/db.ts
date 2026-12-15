@@ -2,9 +2,9 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { tokenizeForFts } from "./fts.ts";
-import type { SearchScope } from "./types.ts";
+import type { NoteStatus, SearchScope } from "./types.ts";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -82,12 +82,15 @@ CREATE TABLE IF NOT EXISTS milestones (
   commit_sha TEXT,
   title TEXT NOT NULL,
   summary TEXT NOT NULL,
-  files_json TEXT NOT NULL DEFAULT '[]'
+  files_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active',
+  supersedes_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_milestones_ts ON milestones(timestamp);
 CREATE INDEX IF NOT EXISTS idx_milestones_kind ON milestones(kind);
 CREATE INDEX IF NOT EXISTS idx_milestones_session ON milestones(session_id);
+CREATE INDEX IF NOT EXISTS idx_milestones_status ON milestones(status);
 
 CREATE TABLE IF NOT EXISTS git_commits (
   sha TEXT PRIMARY KEY,
@@ -115,7 +118,8 @@ CREATE TABLE IF NOT EXISTS fts_docs (
   is_active_branch INTEGER NOT NULL DEFAULT 1,
   files_json TEXT NOT NULL DEFAULT '[]',
   title TEXT NOT NULL DEFAULT '',
-  body TEXT NOT NULL DEFAULT ''
+  body TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active'
 );
 
 CREATE INDEX IF NOT EXISTS idx_fts_docs_session ON fts_docs(session_id);
@@ -154,22 +158,36 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
     runInTransaction(db, () => {
       const version = getUserVersion(db);
       if (version >= SCHEMA_VERSION) return;
-      if (version > 0 && version < 3) {
-        // v3 replaces entries.raw_json with byte offsets/hashes and splits FTS5
-        // into indexed fts_docs + contentless porter unicode61 memory_fts.
-        // Preserve worktrees and unrelated meta rows; next sync rebuilds the rest.
-        db.exec("DROP TABLE IF EXISTS memory_fts;");
-        db.exec("DROP TABLE IF EXISTS fts_docs;");
-        db.exec("DROP TABLE IF EXISTS entries;");
-        db.exec("DROP TABLE IF EXISTS sessions;");
-        db.exec("DROP TABLE IF EXISTS milestones;");
-        db.exec("DROP TABLE IF EXISTS git_commits;");
-      }
-      db.exec(SCHEMA_SQL);
-      if (version > 0 && version < 3) {
+      if (version === 3) {
+        // Fast in-place v3 -> v4 migration: preserves all indexed data with zero wipe.
         db.exec(
-          "DELETE FROM meta WHERE key = 'git_refs_fingerprint' OR key LIKE 'notes_log_sig:%';",
+          "ALTER TABLE milestones ADD COLUMN status TEXT NOT NULL DEFAULT 'active';",
         );
+        db.exec("ALTER TABLE milestones ADD COLUMN supersedes_id TEXT;");
+        db.exec(
+          "ALTER TABLE fts_docs ADD COLUMN status TEXT NOT NULL DEFAULT 'active';",
+        );
+        db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_milestones_status ON milestones(status);",
+        );
+      } else {
+        if (version > 0 && version < 3) {
+          // v3+ replaces entries.raw_json with byte offsets/hashes and splits FTS5
+          // into indexed fts_docs + contentless porter unicode61 memory_fts.
+          // Preserve worktrees and unrelated meta rows; next sync rebuilds the rest.
+          db.exec("DROP TABLE IF EXISTS memory_fts;");
+          db.exec("DROP TABLE IF EXISTS fts_docs;");
+          db.exec("DROP TABLE IF EXISTS entries;");
+          db.exec("DROP TABLE IF EXISTS sessions;");
+          db.exec("DROP TABLE IF EXISTS milestones;");
+          db.exec("DROP TABLE IF EXISTS git_commits;");
+        }
+        db.exec(SCHEMA_SQL);
+        if (version > 0 && version < 3) {
+          db.exec(
+            "DELETE FROM meta WHERE key = 'git_refs_fingerprint' OR key LIKE 'notes_log_sig:%';",
+          );
+        }
       }
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     });
@@ -230,6 +248,7 @@ export interface FtsDocInput {
   filesJson: string;
   title: string;
   body: string;
+  status?: NoteStatus;
 }
 
 export interface MemoryStatements {
@@ -256,6 +275,7 @@ export interface MemoryStatements {
   selectSessionEntryGraph: StatementSync;
   updateEntryActive: StatementSync;
   selectPinMilestonesBySession: StatementSync;
+  selectStandalonePinMilestones: StatementSync;
 }
 
 /** Statements are prepared once per sync instead of once per session file. */
@@ -316,8 +336,8 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
     insertFtsDoc: db.prepare(
       `INSERT INTO fts_docs (
         doc_id, scope, session_id, entry_id, seq, role, git_branch,
-        timestamp, is_active_branch, files_json, title, body
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        timestamp, is_active_branch, files_json, title, body, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     insertFtsIndex: db.prepare(
       `INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)`,
@@ -325,8 +345,8 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
     upsertMilestone: db.prepare(
       `INSERT OR REPLACE INTO milestones (
         milestone_id, kind, timestamp, session_id, entry_id, git_branch,
-        commit_sha, title, summary, files_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        commit_sha, title, summary, files_json, status, supersedes_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     upsertGitCommit: db.prepare(
       `INSERT OR REPLACE INTO git_commits (
@@ -355,6 +375,13 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
     ),
     selectPinMilestonesBySession: db.prepare(
       "SELECT milestone_id FROM milestones WHERE session_id = ? AND milestone_id LIKE 'pin:%'",
+    ),
+    selectStandalonePinMilestones: db.prepare(
+      `SELECT milestone_id FROM milestones
+       WHERE session_id IS NULL
+         AND milestone_id LIKE 'pin:standalone:%'
+         AND kind = ?
+         AND summary = ?`,
     ),
   };
 }
@@ -400,6 +427,7 @@ export function upsertFtsDoc(stmts: MemoryStatements, doc: FtsDocInput): void {
     doc.filesJson,
     doc.title,
     doc.body,
+    doc.status ?? "active",
   );
   stmts.insertFtsIndex.run(
     res.lastInsertRowid,
@@ -411,6 +439,64 @@ export function upsertFtsDoc(stmts: MemoryStatements, doc: FtsDocInput): void {
 export function upsertFtsDocWithDb(db: DatabaseSync, doc: FtsDocInput): void {
   const stmts = prepareMemoryStatements(db);
   upsertFtsDoc(stmts, doc);
+}
+
+const FIND_UNSUPERSEDED_SQL = `
+SELECT m.milestone_id
+FROM milestones m
+WHERE m.milestone_id IN (
+  SELECT DISTINCT supersedes_id
+  FROM milestones
+  WHERE supersedes_id IS NOT NULL
+    AND supersedes_id != ''
+    AND supersedes_id != milestone_id
+)
+AND (
+  m.status != 'superseded'
+  OR EXISTS (
+    SELECT 1 FROM fts_docs d
+    WHERE d.doc_id = 'milestone:' || m.milestone_id
+      AND d.status != 'superseded'
+  )
+)
+`;
+
+function applySupersessionUpdates(db: DatabaseSync, milestoneIds: string[]): void {
+  const updateMilestone = db.prepare(
+    "UPDATE milestones SET status = 'superseded' WHERE milestone_id = ?",
+  );
+  const updateFts = db.prepare(
+    "UPDATE fts_docs SET status = 'superseded' WHERE doc_id = ?",
+  );
+  for (const id of milestoneIds) {
+    updateMilestone.run(id);
+    updateFts.run(`milestone:${id}`);
+  }
+}
+
+/**
+ * Marks any milestone referenced by another milestone's `supersedes_id` as
+ * `superseded` in both `milestones` and `fts_docs`. Opens a write transaction
+ * only when at least one row actually needs updating.
+ */
+export function reconcileSupersessions(
+  db: DatabaseSync,
+  inTransaction = false,
+): number {
+  const rows = db.prepare(FIND_UNSUPERSEDED_SQL).all() as Array<{
+    milestone_id: string;
+  }>;
+  if (rows.length === 0) return 0;
+
+  const ids = rows.map((r) => r.milestone_id);
+  if (inTransaction) {
+    applySupersessionUpdates(db, ids);
+  } else {
+    runInTransaction(db, () => {
+      applySupersessionUpdates(db, ids);
+    });
+  }
+  return ids.length;
 }
 
 /**
@@ -431,7 +517,7 @@ export const MEMORY_DB_SCHEMA_SUMMARY = `Tables:
 - worktrees(cwd, session_dir, last_branch, last_seen_at)
 - sessions(session_id, cwd, file_path, git_branch, session_name, parent_session, started_at, ended_at, entry_count, turn_count, branch_count, first_user_msg, touched_files_json, file_mtime_ms, file_size, synced_byte_offset, first_entry_hash, last_entry_hash, synced_at)
 - entries(id, session_id, seq, entry_id, parent_id, entry_type, role, timestamp, is_active_branch, text_content, thinking_content, tool_name, target_files, is_error, error_summary, model, byte_offset, byte_length, line_hash) -- UNIQUE(session_id, entry_id); raw JSON lives in sessions.file_path at byte_offset..byte_offset+byte_length
-- milestones(milestone_id, kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary, files_json) -- kind IN ('decision','idea','deadend','note','compaction','branch_summary','label','git_commit')
+- milestones(milestone_id, kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary, files_json, status, supersedes_id) -- kind IN ('decision','idea','deadend','note','compaction','branch_summary','label','git_commit'); status IN ('active','superseded','resolved')
 - git_commits(sha, short_sha, timestamp, author, refs, subject, body, files_json) -- timestamp is UTC ISO-8601
-- fts_docs(id, doc_id, scope, session_id, entry_id, seq, role, git_branch, timestamp, is_active_branch, files_json, title, body) -- indexed metadata + display text; scope IN ('dialogue','thinking','tool','summary','note','git')
+- fts_docs(id, doc_id, scope, session_id, entry_id, seq, role, git_branch, timestamp, is_active_branch, files_json, title, body, status) -- indexed metadata + display text; scope IN ('dialogue','thinking','tool','summary','note','git')
 - memory_fts(title, body) -- contentless FTS5 porter unicode61 index (CJK 1+2-gram); join via memory_fts.rowid = fts_docs.id`;

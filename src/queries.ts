@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   openReadOnlyMemoryDb,
   prepareMemoryStatements,
+  reconcileSupersessions,
   runInTransaction,
   upsertFtsDoc,
 } from "./db.ts";
@@ -11,7 +12,14 @@ import {
   firstLine,
   readRawLineAtOffset,
 } from "./session-parser.ts";
-import type { MilestoneKind, NoteKind, ProjectLocation, SearchScope } from "./types.ts";
+import {
+  isNoteStatus,
+  type MilestoneKind,
+  type NoteKind,
+  type NoteStatus,
+  type ProjectLocation,
+  type SearchScope,
+} from "./types.ts";
 
 function parseStringArray(json: string): string[] {
   try {
@@ -117,12 +125,99 @@ export function listSessions(
   }));
 }
 
+export interface NoteStaleness {
+  commitsSince: number;
+  changedFiles: string[];
+  latestCommitSha: string | null;
+}
+
+function normalizeRelPath(filePath: string): string {
+  return filePath.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+}
+
+/**
+ * Zero-LLM code-drift detection: checks indexed `git_commits` after the note's
+ * anchor commit (or timestamp if no commit SHA is stored/indexed) to see if any
+ * files cited by the note were modified.
+ */
+export function computeNoteStaleness(
+  db: DatabaseSync,
+  note: { timestamp: string; commitSha: string | null; files: string[] },
+): NoteStaleness | null {
+  const normalizedNoteFiles = new Set(
+    note.files.map(normalizeRelPath).filter((f) => f.length > 0),
+  );
+  if (normalizedNoteFiles.size === 0) return null;
+
+  let refTimestamp = note.timestamp;
+  if (note.commitSha) {
+    const commitRow = db
+      .prepare("SELECT timestamp FROM git_commits WHERE sha = ?")
+      .get(note.commitSha) as { timestamp: string } | undefined;
+    if (commitRow?.timestamp) {
+      refTimestamp = commitRow.timestamp;
+    }
+  }
+
+  const commitRows = note.commitSha
+    ? (db
+        .prepare(
+          `SELECT sha, files_json FROM git_commits
+           WHERE timestamp > ? AND sha != ?
+           ORDER BY timestamp DESC`,
+        )
+        .all(refTimestamp, note.commitSha) as Array<{
+        sha: string;
+        files_json: string;
+      }>)
+    : (db
+        .prepare(
+          `SELECT sha, files_json FROM git_commits
+           WHERE timestamp > ?
+           ORDER BY timestamp DESC`,
+        )
+        .all(refTimestamp) as Array<{
+        sha: string;
+        files_json: string;
+      }>);
+
+  let commitsSince = 0;
+  const changedFilesSet = new Set<string>();
+  let latestCommitSha: string | null = null;
+
+  for (const row of commitRows) {
+    const commitFiles = parseStringArray(row.files_json);
+    let matched = false;
+    for (const file of commitFiles) {
+      const norm = normalizeRelPath(file);
+      if (normalizedNoteFiles.has(norm)) {
+        matched = true;
+        changedFilesSet.add(norm);
+      }
+    }
+    if (matched) {
+      commitsSince++;
+      if (latestCommitSha === null) {
+        latestCommitSha = row.sha;
+      }
+    }
+  }
+
+  if (commitsSince === 0) return null;
+  return {
+    commitsSince,
+    changedFiles: Array.from(changedFilesSet),
+    latestCommitSha,
+  };
+}
+
 export interface SearchOptions {
   query?: string;
   queries?: string[];
   scope?: SearchScope;
   includeAbandonedBranches?: boolean;
   includeThinking?: boolean;
+  activeNotesOnly?: boolean;
   sessionId?: string;
   branch?: string;
   file?: string;
@@ -144,6 +239,8 @@ export interface SearchHit {
   title: string;
   snippet: string;
   score: number;
+  status?: NoteStatus;
+  staleness?: NoteStaleness | null;
 }
 
 function makeSnippet(text: string, terms: string[], maxLen = 260): string {
@@ -224,6 +321,7 @@ interface RawDocRow {
   is_active_branch: number;
   title: string;
   body: string;
+  status: string;
   raw_bm25?: number;
 }
 
@@ -233,6 +331,13 @@ interface ScoredDoc {
 }
 
 const RRF_K = 60;
+
+function statusWeight(scope: string, status: string): number {
+  if (scope === "note" && (status === "superseded" || status === "resolved")) {
+    return 0.65;
+  }
+  return 1.0;
+}
 
 export function searchMemory(
   db: DatabaseSync,
@@ -270,6 +375,9 @@ export function searchMemory(
   if (!includeAbandoned) {
     clauses.push("d.is_active_branch = 1");
   }
+  if (options.activeNotesOnly === true) {
+    clauses.push("(d.scope != 'note' OR d.status = 'active')");
+  }
   if (options.sessionId) {
     clauses.push("d.session_id = ?");
     filterParams.push(resolveSessionId(db, options.sessionId));
@@ -294,7 +402,7 @@ export function searchMemory(
   const filterSql = clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "";
   const ftsStmt = db.prepare(
     `SELECT d.doc_id, d.scope, d.session_id, d.entry_id, d.seq, d.role,
-            d.git_branch, d.timestamp, d.is_active_branch, d.title, d.body,
+            d.git_branch, d.timestamp, d.is_active_branch, d.title, d.body, d.status,
             bm25(memory_fts, 2.0, 1.0) AS raw_bm25
      FROM memory_fts
      JOIN fts_docs d ON d.id = memory_fts.rowid
@@ -316,7 +424,7 @@ export function searchMemory(
     return db
       .prepare(
         `SELECT d.doc_id, d.scope, d.session_id, d.entry_id, d.seq, d.role,
-                d.git_branch, d.timestamp, d.is_active_branch, d.title, d.body
+                d.git_branch, d.timestamp, d.is_active_branch, d.title, d.body, d.status
          FROM fts_docs d
          WHERE ${where.join(" AND ")}
          ORDER BY d.timestamp DESC
@@ -350,7 +458,10 @@ export function searchMemory(
     if (rows.length > 0) {
       const scored = rows.map((row) => ({
         row,
-        score: Math.max(1e-9, -(row.raw_bm25 ?? 0)) * scopeWeight(row.scope),
+        score:
+          Math.max(1e-9, -(row.raw_bm25 ?? 0)) *
+          scopeWeight(row.scope) *
+          statusWeight(row.scope, row.status),
       }));
       scored.sort(
         (a, b) =>
@@ -374,7 +485,10 @@ export function searchMemory(
       const titleHit = lowerTerms.some((t) => lowerTitle.includes(t));
       return {
         row,
-        score: (titleHit ? 2.0 : 1.0) * scopeWeight(row.scope),
+        score:
+          (titleHit ? 2.0 : 1.0) *
+          scopeWeight(row.scope) *
+          statusWeight(row.scope, row.status),
       };
     });
     scored.sort(
@@ -409,7 +523,10 @@ export function searchMemory(
     }
     ranked = Array.from(rrfByDocId.values()).map(({ row, rrfSum }) => ({
       row,
-      score: rrfSum * scopeWeight(row.scope),
+      score:
+        rrfSum *
+        scopeWeight(row.scope) *
+        statusWeight(row.scope, row.status),
     }));
     ranked.sort(
       (a, b) =>
@@ -456,13 +573,54 @@ export function searchMemory(
     for (const row of titleRows) sessionTitles.set(row.session_id, row.title);
   }
 
+  const noteMetaByMilestoneId = new Map<
+    string,
+    {
+      timestamp: string;
+      commitSha: string | null;
+      files: string[];
+      status: NoteStatus;
+    }
+  >();
+  const noteMilestoneIds = Array.from(
+    new Set(
+      selected
+        .filter(
+          (s) => s.row.scope === "note" && s.row.doc_id.startsWith("milestone:"),
+        )
+        .map((s) => s.row.doc_id.slice("milestone:".length)),
+    ),
+  );
+  if (noteMilestoneIds.length > 0) {
+    const msRows = db
+      .prepare(
+        `SELECT milestone_id, timestamp, commit_sha, files_json, status
+         FROM milestones WHERE milestone_id IN (${noteMilestoneIds.map(() => "?").join(", ")})`,
+      )
+      .all(...noteMilestoneIds) as Array<{
+      milestone_id: string;
+      timestamp: string;
+      commit_sha: string | null;
+      files_json: string;
+      status: string;
+    }>;
+    for (const row of msRows) {
+      noteMetaByMilestoneId.set(row.milestone_id, {
+        timestamp: row.timestamp,
+        commitSha: row.commit_sha,
+        files: parseStringArray(row.files_json),
+        status: isNoteStatus(row.status) ? row.status : "active",
+      });
+    }
+  }
+
   const dedupHighlightTerms = Array.from(new Set(allHighlightTerms));
 
   return selected.map(({ row: r, score }) => {
     const sessionTitle = ENTRY_SCOPES.has(r.scope)
       ? sessionTitles.get(r.session_id)
       : undefined;
-    return {
+    const hit: SearchHit = {
       docId: r.doc_id,
       scope: r.scope,
       sessionId: r.session_id,
@@ -476,6 +634,21 @@ export function searchMemory(
       snippet: makeSnippet(r.body || r.title, dedupHighlightTerms),
       score,
     };
+
+    if (r.scope === "note" && r.doc_id.startsWith("milestone:")) {
+      const milestoneId = r.doc_id.slice("milestone:".length);
+      const meta = noteMetaByMilestoneId.get(milestoneId);
+      if (meta) {
+        hit.status = meta.status;
+        hit.staleness = computeNoteStaleness(db, {
+          timestamp: meta.timestamp,
+          commitSha: meta.commitSha,
+          files: meta.files,
+        });
+      }
+    }
+
+    return hit;
   });
 }
 
@@ -789,6 +962,78 @@ function hasMultipleStatements(sql: string): boolean {
   return false;
 }
 
+function stripSqlLiteralsAndComments(sql: string): string {
+  const out: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]!;
+
+    if (inSingle) {
+      if (ch === "'") {
+        if (sql[i + 1] === "'") {
+          i++;
+        } else {
+          inSingle = false;
+        }
+      }
+      continue;
+    }
+
+    if (inDouble) {
+      if (ch === '"') {
+        if (sql[i + 1] === '"') {
+          i++;
+        } else {
+          inDouble = false;
+        }
+      }
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      out.push(" ");
+      continue;
+    }
+
+    if (ch === '"') {
+      inDouble = true;
+      out.push(" ");
+      continue;
+    }
+
+    if (ch === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i);
+      out.push(" ");
+      if (nl < 0) break;
+      i = nl;
+      continue;
+    }
+
+    if (ch === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      out.push(" ");
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+
+    out.push(ch);
+  }
+
+  return out.join("");
+}
+
+function hasUnboundedRecursiveCte(sql: string): boolean {
+  const stripped = stripSqlLiteralsAndComments(sql);
+  if (!/\bWITH\s+RECURSIVE\b/i.test(stripped)) {
+    return false;
+  }
+  return !/\b(WHERE|LIMIT)\b/i.test(stripped);
+}
+
 export function runReadOnlySql(
   dbPath: string,
   sql: string,
@@ -805,6 +1050,11 @@ export function runReadOnlySql(
   }
   if (hasMultipleStatements(cleaned)) {
     throw new Error("Only a single SQL statement is allowed per query.");
+  }
+  if (hasUnboundedRecursiveCte(cleaned)) {
+    throw new Error(
+      "Unbounded WITH RECURSIVE queries are rejected; use bounded recursion with a WHERE or LIMIT clause.",
+    );
   }
 
   const limit = Math.min(Math.max(maxRows, 1), 500);
@@ -843,6 +1093,9 @@ export interface PinNoteParams {
   text: string;
   gitBranch: string | null;
   files?: string[];
+  commitSha?: string | null;
+  supersedesId?: string | null;
+  status?: NoteStatus;
 }
 
 export function insertPinNote(
@@ -854,6 +1107,11 @@ export function insertPinNote(
   const milestoneId = `pin:${params.sessionId ?? "standalone"}:${params.entryId ?? suffix}:${suffix}`;
   const title = `[${params.kind}] ${firstLine(params.text, 100)}`;
   const filesJson = JSON.stringify(params.files ?? []);
+  const status: NoteStatus = params.status ?? "active";
+  const supersedesId = params.supersedesId
+    ? params.supersedesId.trim().replace(/^milestone:/, "") || null
+    : null;
+  const commitSha = params.commitSha ?? null;
 
   runInTransaction(db, () => {
     const stmts = prepareMemoryStatements(db);
@@ -864,10 +1122,12 @@ export function insertPinNote(
       params.sessionId,
       params.entryId,
       params.gitBranch,
-      null,
+      commitSha,
       title,
       params.text.trim(),
       filesJson,
+      status,
+      supersedesId,
     );
 
     upsertFtsDoc(stmts, {
@@ -883,7 +1143,12 @@ export function insertPinNote(
       filesJson,
       title,
       body: params.text.trim(),
+      status,
     });
+
+    if (supersedesId) {
+      reconcileSupersessions(db, true);
+    }
   });
 
   return { milestoneId, timestamp };
@@ -992,6 +1257,86 @@ export function getTimeline(
   return items.slice(0, limit).reverse();
 }
 
+interface L0SessionRow {
+  session_id: string;
+  git_branch: string | null;
+  session_name: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  turn_count: number;
+  first_user_msg: string | null;
+}
+
+function selectL0RecentSessions(
+  db: DatabaseSync,
+  gitBranch: string | null,
+): L0SessionRow[] {
+  const totalLimit = 5;
+  if (!gitBranch) {
+    return db
+      .prepare(
+        `SELECT session_id, git_branch, session_name, started_at, ended_at, turn_count, first_user_msg
+         FROM sessions
+         ORDER BY COALESCE(ended_at, started_at) DESC
+         LIMIT ?`,
+      )
+      .all(totalLimit) as L0SessionRow[];
+  }
+
+  const branchRows = db
+    .prepare(
+      `SELECT session_id, git_branch, session_name, started_at, ended_at, turn_count, first_user_msg
+       FROM sessions
+       WHERE git_branch = ?
+       ORDER BY COALESCE(ended_at, started_at) DESC
+       LIMIT 3`,
+    )
+    .all(gitBranch) as L0SessionRow[];
+
+  const result: L0SessionRow[] = [...branchRows];
+  const seen = new Set(result.map((r) => r.session_id));
+
+  const remaining = totalLimit - result.length;
+  if (remaining > 0) {
+    const otherRows = db
+      .prepare(
+        `SELECT session_id, git_branch, session_name, started_at, ended_at, turn_count, first_user_msg
+         FROM sessions
+         WHERE git_branch IS NULL OR git_branch != ?
+         ORDER BY COALESCE(ended_at, started_at) DESC
+         LIMIT ?`,
+      )
+      .all(gitBranch, remaining) as L0SessionRow[];
+    for (const row of otherRows) {
+      if (!seen.has(row.session_id) && result.length < totalLimit) {
+        seen.add(row.session_id);
+        result.push(row);
+      }
+    }
+  }
+
+  // If fewer than 2 sessions exist on other branches, fill any leftover slots
+  // from overall recent sessions so single-branch projects still show up to 5.
+  if (result.length < totalLimit) {
+    const fallbackRows = db
+      .prepare(
+        `SELECT session_id, git_branch, session_name, started_at, ended_at, turn_count, first_user_msg
+         FROM sessions
+         ORDER BY COALESCE(ended_at, started_at) DESC
+         LIMIT ?`,
+      )
+      .all(totalLimit) as L0SessionRow[];
+    for (const row of fallbackRows) {
+      if (!seen.has(row.session_id) && result.length < totalLimit) {
+        seen.add(row.session_id);
+        result.push(row);
+      }
+    }
+  }
+
+  return result;
+}
+
 export function buildL0PromptContext(
   db: DatabaseSync,
   location: ProjectLocation,
@@ -1013,49 +1358,64 @@ export function buildL0PromptContext(
     commit_count: number;
   };
 
-  const recentSessions = listSessions(db, { limit: 5 });
+  const recentSessions = selectL0RecentSessions(db, location.gitBranch);
   const recentNotes = db
     .prepare(
-      `SELECT kind, timestamp, session_id, entry_id, title
+      `SELECT milestone_id, kind, timestamp, session_id, entry_id, commit_sha, title, files_json
        FROM milestones
        WHERE kind IN ('decision', 'idea', 'deadend', 'note')
-       ORDER BY timestamp DESC
-       LIMIT 5`,
+         AND status NOT IN ('superseded', 'resolved')
+       ORDER BY
+         CASE WHEN kind IN ('decision', 'deadend') THEN 0 ELSE 1 END ASC,
+         timestamp DESC
+       LIMIT 6`,
     )
     .all() as Array<{
+    milestone_id: string;
     kind: string;
     timestamp: string;
     session_id: string | null;
     entry_id: string | null;
+    commit_sha: string | null;
     title: string;
+    files_json: string;
   }>;
 
   const lines: string[] = [
     "<project_memory>",
     `Lossless project memory DB (${location.dbPath}) spans ${counts.session_count} sessions across ${counts.wt_count} worktree(s), ${counts.note_count} pinned note(s), ${counts.branch_summary_count} abandoned-branch summary(ies), and ${counts.commit_count} git commit(s).`,
     "Use `memory_list_sessions`, `memory_search`, `memory_read`, and `memory_sql` to inspect past reasoning, rejected branches, experiment outputs, and commits verbatim on demand. Use `memory_pin` when the user makes a key decision, discovers an insight, or hits an instructive dead-end worth citing in future articles/reports.",
+    "Verify cited files on the current branch before relying on a stale note, and pass `supersedes` to `memory_pin` when reversing a prior decision.",
   ];
 
   if (recentSessions.length > 0) {
     lines.push("Recent sessions:");
     for (const s of recentSessions) {
-      const date = (s.startedAt ?? s.endedAt ?? "").slice(0, 10) || "unknown";
-      const br = s.gitBranch ? ` [${s.gitBranch}]` : "";
-      const topic = s.sessionName || s.firstUserMsg || "(untitled)";
+      const date = (s.started_at ?? s.ended_at ?? "").slice(0, 10) || "unknown";
+      const br = s.git_branch ? ` [${s.git_branch}]` : "";
+      const topic = s.session_name || s.first_user_msg || "(untitled)";
       lines.push(
-        `- ${date} ${s.sessionId}${br} (${s.turnCount} turns): ${topic.slice(0, 100)}`,
+        `- ${date} ${s.session_id}${br} (${s.turn_count} turns): ${topic.slice(0, 100)}`,
       );
     }
   }
 
   if (recentNotes.length > 0) {
-    lines.push("Recent pinned notes:");
+    lines.push("Active pinned notes:");
     for (const n of recentNotes) {
       const date = n.timestamp.slice(0, 10);
       const ref = n.session_id
-        ? ` (${n.session_id}${n.entry_id ? `#${n.entry_id}` : ""})`
+        ? ` (${n.session_id}${n.entry_id ? `#${n.entry_id}` : ""}, id=${n.milestone_id})`
+        : ` (id=${n.milestone_id})`;
+      const staleness = computeNoteStaleness(db, {
+        timestamp: n.timestamp,
+        commitSha: n.commit_sha,
+        files: parseStringArray(n.files_json),
+      });
+      const staleTag = staleness
+        ? ` [stale: ${staleness.commitsSince} commit(s) modified ${staleness.changedFiles.slice(0, 3).join(", ")}${staleness.changedFiles.length > 3 ? ", ..." : ""}]`
         : "";
-      lines.push(`- ${date}${ref}: ${n.title}`);
+      lines.push(`- ${date}${ref}: ${n.title}${staleTag}`);
     }
   }
 

@@ -4,7 +4,11 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { MEMORY_DB_SCHEMA_SUMMARY } from "./db.ts";
-import { readCurrentBranch, resolveProjectLocation } from "./git.ts";
+import {
+  readCurrentBranch,
+  readHeadSha,
+  resolveProjectLocation,
+} from "./git.ts";
 import {
   buildL0PromptContext,
   formatTimelineText,
@@ -22,6 +26,7 @@ import {
   NOTE_KINDS,
   SEARCH_SCOPES,
   type NoteKind,
+  type NoteStatus,
   type ProjectLocation,
   type SearchScope,
   type SyncStats,
@@ -156,12 +161,21 @@ export function registerMemoryExtension(
     ctx: Pick<ExtensionContext, "cwd" | "sessionManager">,
     kind: NoteKind,
     text: string,
-    files: string[] = [],
+    opts: {
+      files?: string[];
+      supersedes?: string;
+      status?: NoteStatus;
+    } = {},
   ) => {
     const location = resolveLocation(ctx.cwd);
     const sessionId = ctx.sessionManager?.getSessionId?.() ?? null;
     const entryId = ctx.sessionManager?.getLeafId?.() ?? null;
     const gitBranch = location.gitBranch;
+    const commitSha = location.isGitRepo ? readHeadSha(ctx.cwd) : null;
+    const files = opts.files ?? [];
+    const supersedes =
+      opts.supersedes?.trim().replace(/^milestone:/, "") || null;
+    const status: NoteStatus = opts.status ?? "active";
     const trimmed = text.trim();
 
     // Persist durably in Pi's immutable JSONL event log (L2)
@@ -171,6 +185,9 @@ export function registerMemoryExtension(
       targetEntryId: entryId,
       gitBranch,
       files,
+      ...(commitSha ? { commitSha } : {}),
+      ...(supersedes ? { supersedes } : {}),
+      ...(status !== "active" ? { status } : {}),
     });
 
     // Sync immediately so flushed JSONL notes are indexed under their real entry
@@ -203,10 +220,13 @@ export function registerMemoryExtension(
         text: trimmed,
         gitBranch,
         files,
+        commitSha,
+        supersedesId: supersedes,
+        status,
       });
     });
 
-    return { sessionId, entryId, pinned };
+    return { sessionId, entryId, commitSha, status, supersedes, pinned };
   };
 
   // --- Lifecycle hooks ---
@@ -347,6 +367,11 @@ export function registerMemoryExtension(
           description:
             "Whether to include entries from abandoned /tree branches (default true).",
         },
+        active_notes_only: {
+          type: "boolean",
+          description:
+            "Exclude superseded and resolved notes from search results (default false).",
+        },
         session_id: {
           type: "string",
           description: "Optional session_id to restrict search to one session.",
@@ -375,6 +400,7 @@ export function registerMemoryExtension(
         file?: string;
         include_thinking?: boolean;
         include_abandoned_branches?: boolean;
+        active_notes_only?: boolean;
         session_id?: string;
         since?: string;
         until?: string;
@@ -399,6 +425,7 @@ export function registerMemoryExtension(
           file: p.file,
           includeThinking: p.include_thinking,
           includeAbandonedBranches: p.include_abandoned_branches,
+          activeNotesOnly: p.active_notes_only,
           sessionId: p.session_id,
           since: p.since,
           until: p.until,
@@ -553,6 +580,17 @@ export function registerMemoryExtension(
           items: { type: "string" },
           description: "Optional related file paths.",
         },
+        supersedes: {
+          type: "string",
+          description:
+            "Optional prior milestone_id that this note supersedes (marks the old note as superseded).",
+        },
+        status: {
+          type: "string",
+          enum: ["active", "resolved"],
+          description:
+            "Lifecycle status of this note (default 'active'). Use 'resolved' for closed issues or dead-ends.",
+        },
       },
       required: ["text"],
       additionalProperties: false,
@@ -562,24 +600,41 @@ export function registerMemoryExtension(
         kind?: NoteKind;
         text: string;
         files?: string[];
+        supersedes?: string;
+        status?: "active" | "resolved";
       };
       const kind: NoteKind = p.kind ?? "decision";
       const text = p.text.trim();
       if (!text) {
         throw new Error("Note text cannot be empty.");
       }
+      if (
+        p.status !== undefined &&
+        p.status !== "active" &&
+        p.status !== "resolved"
+      ) {
+        throw new Error("Note status must be 'active' or 'resolved'.");
+      }
 
-      const { sessionId, entryId, pinned } = pinNote(ctx, kind, text, p.files ?? []);
+      const { sessionId, entryId, commitSha, status, supersedes, pinned } =
+        pinNote(ctx, kind, text, {
+          files: p.files ?? [],
+          supersedes: p.supersedes,
+          status: p.status,
+        });
       return jsonToolResult(
         {
           pinned: true,
           kind,
+          status,
+          commitSha,
+          ...(supersedes ? { supersedes } : {}),
           sessionId,
           entryId,
           milestoneId: pinned.milestoneId,
           timestamp: pinned.timestamp,
         },
-        { kind, milestoneId: pinned.milestoneId },
+        { kind, status, milestoneId: pinned.milestoneId },
       );
     },
   });

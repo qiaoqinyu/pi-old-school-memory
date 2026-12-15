@@ -130,6 +130,86 @@ export function readCurrentBranch(cwd: string): string | null {
   return detachedRaw ? `detached@${detachedRaw.trim()}` : null;
 }
 
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+
+function resolveGitCommonDirFromGitDir(gitDir: string): string {
+  try {
+    const commondir = readFileSync(join(gitDir, "commondir"), "utf8").trim();
+    if (commondir) {
+      return resolve(gitDir, commondir);
+    }
+  } catch {
+    // Main repository has no commondir file; gitDir itself is the common dir.
+  }
+  return gitDir;
+}
+
+function readRefShaFromDir(dir: string, refName: string): string | null {
+  try {
+    const refVal = readFileSync(join(dir, refName), "utf8").trim();
+    if (FULL_SHA_RE.test(refVal)) {
+      return refVal.toLowerCase();
+    }
+  } catch {
+    // Loose ref may be absent when packed
+  }
+
+  try {
+    const packed = readFileSync(join(dir, "packed-refs"), "utf8");
+    for (const line of packed.split(/\r?\n/)) {
+      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+      const spaceIdx = line.indexOf(" ");
+      if (spaceIdx < 40) continue;
+      const sha = line.slice(0, spaceIdx);
+      const name = line.slice(spaceIdx + 1).trim();
+      if (name === refName && FULL_SHA_RE.test(sha)) {
+        return sha.toLowerCase();
+      }
+    }
+  } catch {
+    // packed-refs may not exist
+  }
+
+  return null;
+}
+
+/**
+ * Full 40-char HEAD commit SHA, or `null` outside a git repo or on an unborn
+ * branch. Reads `.git/HEAD` + ref / `packed-refs` directly before falling back
+ * to `git rev-parse HEAD`.
+ */
+export function readHeadSha(cwd: string): string | null {
+  if (!process.env.GIT_DIR) {
+    const gitDir = findGitDir(cwd);
+    if (!gitDir) return null;
+    try {
+      const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+      if (FULL_SHA_RE.test(head)) {
+        return head.toLowerCase();
+      }
+      if (head.startsWith("ref:")) {
+        const refName = head.slice("ref:".length).trim();
+        if (refName) {
+          const direct = readRefShaFromDir(gitDir, refName);
+          if (direct) return direct;
+          const commonDir = resolveGitCommonDirFromGitDir(gitDir);
+          if (commonDir !== gitDir) {
+            const fromCommon = readRefShaFromDir(commonDir, refName);
+            if (fromCommon) return fromCommon;
+          }
+        }
+      }
+    } catch {
+      // Fall through to git CLI fallback
+    }
+  }
+
+  const shaRaw = runGit(cwd, ["rev-parse", "HEAD"]);
+  if (!shaRaw) return null;
+  const sha = shaRaw.trim();
+  return FULL_SHA_RE.test(sha) ? sha.toLowerCase() : null;
+}
+
 export function getGitRefsFingerprint(cwd: string): string | null {
   const refs = runGit(cwd, [
     "for-each-ref",

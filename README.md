@@ -6,13 +6,13 @@ Instead of prematurely compressing every conversation turn into lossy facts or b
 
 ## Architecture
 
-- **L2 (Lossless Event Log)**: Pi's native `~/.pi/agent/sessions/--<path>--/*.jsonl` files (tree-structured with `parentId`, `compaction`, `branch_summary`, `label`, and custom notes) + `git log`.
-- **L1 (High-Scent Index)**: Local SQLite database powered by Node's built-in `node:sqlite` (zero external dependencies) with WAL mode and FTS5 `trigram` full-text search (plus automatic fallback for 1–2 character CJK/English terms). The schema is created once and versioned with `PRAGMA user_version`.
+- **L2 (Lossless Event Log)**: Pi's native `~/.pi/agent/sessions/--<path>--/*.jsonl` files (tree-structured with `parentId`, `compaction`, `branch_summary`, `label`, and custom notes) + `git log`. Raw tool outputs are read directly from JSONL by recorded `(byte_offset, byte_length)` instead of being duplicated in SQLite.
+- **L1 (High-Scent Index)**: Local SQLite database powered by Node's built-in `node:sqlite` (zero external dependencies) with WAL mode, indexed `fts_docs` metadata, and contentless FTS5 `porter unicode61` full-text search with CJK 1+2-gram indexing, multi-query Reciprocal Rank Fusion (RRF), and substring fallback. The schema is versioned with `PRAGMA user_version` (Schema v4, with in-place migration from v3).
 
 Timestamps are stored as UTC ISO-8601 across sessions, entries and Git commits, so date filters and ordering compare directly. A date-only `since`/`until` value covers that whole day.
 
-Session logs are append-only, so the index follows the same rule. When the stored rows are a prefix of the freshly parsed entries, only the new tail is written; a rewritten or truncated log falls back to a full rebuild, and `/memory-sync` forces one. Re-indexing a 2.85MB session costs about 35ms this way against roughly 220ms for a full rewrite of the same session. The index is refreshed when a tool or slash command reads it, not on every turn.
-- **L0 (Minimal Hot Cache)**: A compact, session-stable `<project_memory>` suffix appended via `before_agent_start` (preserving KV / Prompt Cache) with counts, recent sessions, and recent pinned notes.
+Session logs are append-only, so the index follows the same rule. Tail sync verifies head/tail entry hashes and reads only newly appended bytes `[synced_byte_offset, fileSize)`; a rewritten or truncated log falls back to a full rebuild, and `/memory-sync` forces one. The index is refreshed when a tool or slash command reads it, not on every turn.
+- **L0 (Minimal Hot Cache)**: A compact, session-stable `<project_memory>` suffix appended via `before_agent_start` (preserving KV / Prompt Cache) with counts, branch-aware recent sessions (prioritizing the current branch), and active pinned notes (prioritizing `decision`/`deadend`, excluding `superseded`/`resolved`, and flagging code-drift staleness when later commits modify cited files).
 
 ### Storage Location (Multi-Worktree Friendly)
 
@@ -37,19 +37,19 @@ This is handled automatically. Before each scan, the sync looks for `.pi/old-sch
 | Tool | Purpose |
 | --- | --- |
 | `memory_list_sessions` | Survey sessions across all worktrees with dates, branches, turn/branch counts, touched files, and milestone counts. |
-| `memory_search` | Hybrid FTS5 (`trigram`) + short-term search across `dialogue`, `thinking`, `tool`, `summary`, `note`, and `git` scopes (includes abandoned `/tree` branches by default). |
-| `memory_read` | Verbatim replay around an `entry_id` or `from_seq..to_seq` window, or `mode="branch"` to walk an exact active/abandoned `parentId` chain. Reports the `range` it actually read and whether it was `truncated`. |
-| `memory_sql` | Read-only SQLite `SELECT` / `WITH` queries for cross-branch timelines and custom aggregations. |
-| `memory_pin` | Anchor a concise `decision`, `idea`, `deadend`, or `note` to the current session entry (persisted to Pi's JSONL and indexed immediately). |
+| `memory_search` | FTS5 `porter unicode61` + CJK 1+2-gram search with multi-query RRF, `branch`/`file` filters, `include_thinking` opt-in, `active_notes_only` filter, and zero-LLM note staleness metadata across `dialogue`, `thinking`, `tool`, `summary`, `note`, and `git` scopes. |
+| `memory_read` | Verbatim replay around an `entry_id` or `from_seq..to_seq` window, or `mode="branch"` to walk an exact active/abandoned `parentId` chain. Reads raw tool outputs directly from L2 JSONL byte offsets on demand. |
+| `memory_sql` | Read-only SQLite `SELECT` / `WITH` queries (requiring bounded recursion for `WITH RECURSIVE`) for cross-branch timelines and custom aggregations. |
+| `memory_pin` | Anchor a concise `decision`, `idea`, `deadend`, or `note` to the current session entry with automatic `commit_sha` capture, optional `supersedes` (marking prior notes `superseded`), and `status` (`active` \| `resolved`). |
 
 ## Command Line (any agent)
 
 Agents that are not Pi, such as agy or Claude Code, use the same database through `bin/pi-memory.ts`. Run it from anywhere inside the project; it finds the database the same way the extension does and syncs before every command. Read commands print JSON.
 
 ```bash
-pi-memory search "<query>" [--scope note] [--active-only]
-pi-memory sessions | read <session-id> --entry <id> | timeline | sql "<SELECT ...>" | schema
-pi-memory pin decision "<conclusion and why>" --agent <name> [--files a,b]
+pi-memory search "<query>" [--queries "q1|q2"] [--scope note] [--branch B] [--file F] [--include-thinking] [--active-only] [--active-notes-only]
+pi-memory sessions | read <session-id> --entry <id> [--raw] | timeline | sql "<SELECT ...>" | schema
+pi-memory pin decision "<conclusion and why>" --agent <name> [--files a,b] [--supersedes <id>] [--status active|resolved]
 pi-memory sync [--force]
 ```
 
