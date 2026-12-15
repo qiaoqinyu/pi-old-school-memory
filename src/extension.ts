@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type {
@@ -159,15 +159,23 @@ export function registerMemoryExtension(
     const nextBranches = new Map(cached.worktreeBranches);
     let branchesChanged = false;
     for (const wtPath of nextBranches.keys()) {
+      // Ordinary/linked worktree roots have .git; unpruned deleted directories
+      // and bare repositories do not. Keep their cached value untouched.
+      if (!existsSync(join(wtPath, ".git"))) continue;
       const fresh = normalizeCurrentBranch(readCurrentBranch(wtPath));
       if (fresh !== nextBranches.get(wtPath)) {
         nextBranches.set(wtPath, fresh);
         branchesChanged = true;
       }
     }
-    const freshCurrent = normalizeCurrentBranch(readCurrentBranch(cwd));
     const currentRoot = cached.gitTopLevel ?? cached.cwd;
+    const currentHasGitDir = existsSync(join(currentRoot, ".git"));
+    // Bare repositories have no .git directory; keep their explicit null branch.
+    const freshCurrent = currentHasGitDir
+      ? normalizeCurrentBranch(readCurrentBranch(cwd))
+      : cached.gitBranch;
     if (
+      currentHasGitDir &&
       nextBranches.has(currentRoot) &&
       nextBranches.get(currentRoot) !== freshCurrent
     ) {
@@ -250,14 +258,18 @@ export function registerMemoryExtension(
       opts.supersedes?.trim().replace(/^milestone:/, "") || null;
     const status: NoteStatus = opts.status ?? "active";
     const trimmed = text.trim();
+    const suffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const pinId = `pin:${sessionId ?? "standalone"}:${entryId ?? suffix}:${suffix}`;
 
-    // Persist durably in Pi's immutable JSONL event log (L2)
+    // Persist durably in Pi's immutable JSONL event log (L2). The stable pinId
+    // makes supersession references rebuildable from the lossless log.
     pi.appendEntry(MEMORY_NOTE_CUSTOM_TYPE, {
       kind,
       text: trimmed,
       targetEntryId: entryId,
       gitBranch,
       files,
+      pinId,
       ...(commitSha ? { commitSha } : {}),
       ...(supersedes ? { supersedes } : {}),
       ...(status !== "active" ? { status } : {}),
@@ -296,6 +308,7 @@ export function registerMemoryExtension(
         commitSha,
         supersedesId: supersedes,
         status,
+        pinId,
       });
     });
 

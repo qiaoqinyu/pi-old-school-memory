@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -484,6 +484,7 @@ test("readGitCommits includes merge first-parent changed files without dropping 
   const mergeSha = git(repo, ["rev-parse", "HEAD"]);
 
   const commits = readGitCommits(repo, 100);
+  assert.ok(commits, "readGitCommits should succeed");
   const shas = commits.map((c) => c.sha);
   assert.equal(new Set(shas).size, shas.length, "no duplicate SHAs");
   assert.ok(shas.includes(featureSha), "side-branch commit kept");
@@ -494,4 +495,324 @@ test("readGitCommits includes merge first-parent changed files without dropping 
     merges[0]!.files.includes("feature.ts"),
     `merge relative to first parent should include feature.ts: ${merges[0]!.files.join(",")}`,
   );
+});
+
+test("extension cache refresh preserves deleted worktree branch and bare repo null branch", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-cache-refresh-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir, { recursive: true });
+  initRepo(repo);
+  const wt = join(root, "wt-still-registered");
+  git(repo, ["worktree", "add", "-q", "-b", "exp/keep", wt]);
+
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }> }> }>();
+  registerMemoryExtension(
+    {
+      on: (event: string, handler: (e: unknown, c: unknown) => unknown) => handlers.set(event, handler),
+      registerTool: (tool: { name: string }) => tools.set(tool.name, tool as never),
+      registerCommand: () => {},
+      appendEntry: () => {},
+      sendMessage: () => {},
+      sendUserMessage: () => {},
+    } as never,
+    { agentDir },
+  );
+  const ctx = {
+    cwd: repo,
+    hasUI: false,
+    ui: { notify: () => {} },
+    sessionManager: {
+      getSessionId: () => "cache-s",
+      getLeafId: () => "leaf",
+      getSessionDir: () => getPiSessionDir(repo, agentDir),
+    },
+  };
+  const listPayload = async () => {
+    const result = await tools.get("memory_list_sessions")!.execute("id", {}, undefined, undefined, ctx);
+    return JSON.parse(result.content[0]!.text) as { dbPath: string };
+  };
+  handlers.get("session_start")!({}, ctx);
+  await listPayload();
+
+  // Delete the worktree directory without `git worktree prune`; the cache
+  // refresh must skip it and preserve its last known branch.
+  rmSync(wt, { recursive: true, force: true });
+  await listPayload();
+  await listPayload();
+  const db = openMemoryDb(join(repo, ".git", "pi-old-school-memory", "memory.sqlite"));
+  t.after(() => db.close());
+  const wtRow = db
+    .prepare("SELECT last_branch FROM worktrees WHERE cwd = ?")
+    .get(resolve(wt)) as { last_branch: string | null } | undefined;
+  assert.equal(wtRow?.last_branch, "exp/keep");
+
+  // Bare repo has no .git path; cached refresh must keep its explicit null branch.
+  const bare = join(root, "bare.git");
+  mkdirSync(bare, { recursive: true });
+  git(bare, ["init", "-q", "--bare"]);
+  const bareAppends: Array<{ data: { gitBranch: string | null } }> = [];
+  const bareTools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }> }> }>();
+  const bareHandlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  registerMemoryExtension(
+    {
+      on: (event: string, handler: (e: unknown, c: unknown) => unknown) => bareHandlers.set(event, handler),
+      registerTool: (tool: { name: string }) => bareTools.set(tool.name, tool as never),
+      registerCommand: () => {},
+      appendEntry: (_type: string, data: { gitBranch: string | null }) => bareAppends.push({ data }),
+      sendMessage: () => {},
+      sendUserMessage: () => {},
+    } as never,
+    { agentDir },
+  );
+  const bareCtx = {
+    cwd: bare,
+    hasUI: false,
+    ui: { notify: () => {} },
+    sessionManager: {
+      getSessionId: () => "bare-s",
+      getLeafId: () => "leaf",
+      getSessionDir: () => getPiSessionDir(bare, agentDir),
+    },
+  };
+  const barePayload = async () => {
+    const result = await bareTools.get("memory_list_sessions")!.execute("id", {}, undefined, undefined, bareCtx);
+    return JSON.parse(result.content[0]!.text) as { dbPath: string };
+  };
+  bareHandlers.get("session_start")!({}, bareCtx);
+  const bareInfo = await barePayload();
+  await barePayload();
+  await bareTools.get("memory_pin")!.execute("bp", { text: "BARE_BRANCH_CHECK" }, undefined, undefined, bareCtx);
+  assert.equal(bareAppends.at(-1)!.data.gitBranch, null);
+  const bareDb = openMemoryDb(bareInfo.dbPath);
+  t.after(() => bareDb.close());
+  const bareRow = bareDb
+    .prepare("SELECT last_branch FROM worktrees WHERE cwd = ?")
+    .get(resolve(bare)) as { last_branch: string | null } | undefined;
+  assert.equal(bareRow?.last_branch, null);
+});
+
+test("staleness keeps real nested worktrees, drops ordinary nested cwd, keeps simulated roots, and resolves symlinks", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-nested-roots-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  const agentDir = join(root, "agent");
+  initRepo(repo);
+  mkdirSync(join(repo, "sub"), { recursive: true });
+  mkdirSync(join(repo, ".worktrees"), { recursive: true });
+  const nestedWt = join(repo, ".worktrees", "feature");
+  git(repo, ["worktree", "add", "-q", "-b", "exp/feature", nestedWt]);
+  // Sync from an ordinary nested cwd so worktrees includes a non-.git subdir.
+  syncProjectMemory({ cwd: join(repo, "sub"), agentDir, syncGit: false });
+  syncProjectMemory({ cwd: repo, agentDir, syncGit: false });
+
+  const srcSha = commitFile(repo, "src/a.ts", "a\n", "post note a", "2026-12-10T11:05:00Z");
+  const subSha = commitFile(repo, "sub/src/a.ts", "sub\n", "post note sub", "2026-12-10T11:06:00Z");
+  const simSha = commitFile(repo, "src/z.ts", "z\n", "post note z", "2026-12-10T11:07:00Z");
+  const syncRes = syncProjectMemory({ cwd: repo, agentDir, syncGit: true });
+  const db = openMemoryDb(syncRes.location.dbPath);
+  t.after(() => db.close());
+
+  // Simulated registered nested root (does not exist on disk) must be retained.
+  const simulatedRoot = join(repo, ".worktrees", "simulated");
+  db.prepare(
+    "INSERT INTO worktrees (cwd, session_dir, last_branch, last_seen_at) VALUES (?, ?, ?, ?)",
+  ).run(simulatedRoot, join(root, "sim sessions"), "main", "2026-12-01T00:00:00Z");
+
+  const staleNested = computeNoteStaleness(db, {
+    timestamp: "2026-12-10T11:00:00Z",
+    commitSha: null,
+    files: [join(nestedWt, "src/a.ts")],
+  });
+  assert.deepEqual(staleNested, {
+    commitsSince: 1,
+    changedFiles: ["src/a.ts"],
+    latestCommitSha: srcSha,
+  });
+
+  // Ordinary nested subdirectory /repo/sub is not a root: normalize from /repo.
+  const staleSub = computeNoteStaleness(db, {
+    timestamp: "2026-12-10T11:00:00Z",
+    commitSha: null,
+    files: [join(repo, "sub", "src/a.ts")],
+  });
+  assert.deepEqual(staleSub, {
+    commitsSince: 1,
+    changedFiles: ["sub/src/a.ts"],
+    latestCommitSha: subSha,
+  });
+
+  const staleSimulated = computeNoteStaleness(db, {
+    timestamp: "2026-12-10T11:00:00Z",
+    commitSha: null,
+    files: [join(simulatedRoot, "src/z.ts")],
+  });
+  assert.deepEqual(staleSimulated, {
+    commitsSince: 1,
+    changedFiles: ["src/z.ts"],
+    latestCommitSha: simSha,
+  });
+
+  // Symlink alias of the repository path resolves to the same relative file.
+  const alias = join(root, "repo-alias");
+  symlinkSync(repo, alias, "dir");
+  const staleAlias = computeNoteStaleness(db, {
+    timestamp: "2026-12-10T11:00:00Z",
+    commitSha: null,
+    files: [join(alias, "src/a.ts")],
+  });
+  assert.deepEqual(staleAlias, staleNested);
+
+  // Known root registered via a symlink path: physical alias still matches the
+  // note path supplied through the real repository path.
+  const realRepo2 = join(root, "real-repo-2");
+  const linkRepo2 = join(root, "link-repo-2");
+  mkdirSync(realRepo2, { recursive: true });
+  symlinkSync(realRepo2, linkRepo2, "dir");
+  const db2 = openMemoryDb(join(root, "symlink-roots.sqlite"));
+  t.after(() => db2.close());
+  db2.prepare(
+    "INSERT INTO worktrees (cwd, session_dir, last_branch, last_seen_at) VALUES (?, ?, ?, ?)",
+  ).run(linkRepo2, join(root, "s2"), "main", "2026-12-01T00:00:00Z");
+  const symSha = "b".repeat(40);
+  db2.prepare(
+    `INSERT INTO git_commits (sha, short_sha, timestamp, author, refs, subject, body, files_json)
+     VALUES (?, ?, ?, '', '', 'symlink edit', '', ?)`,
+  ).run(symSha, symSha.slice(0, 7), "2026-12-10T11:05:00Z", JSON.stringify(["src/sym.ts"]));
+  const staleSymRoot = computeNoteStaleness(db2, {
+    timestamp: "2026-12-10T11:00:00Z",
+    commitSha: null,
+    files: [join(realRepo2, "src/sym.ts")],
+  });
+  assert.deepEqual(staleSymRoot, {
+    commitsSince: 1,
+    changedFiles: ["src/sym.ts"],
+    latestCommitSha: symSha,
+  });
+});
+
+function writeFakeGit(
+  dir: string,
+  realGitPath: string,
+  logBehavior: "exec" | "fail" | "empty",
+): string {
+  mkdirSync(dir, { recursive: true });
+  const scriptPath = join(dir, "git");
+  const escaped = realGitPath.replace(/'/g, "'\''");
+  let body: string;
+  if (logBehavior === "fail") {
+    body = `#!/bin/sh\nif [ "$1" = "log" ]; then exit 128; fi\nexec '${escaped}' "$@"\n`;
+  } else if (logBehavior === "empty") {
+    body = `#!/bin/sh\nif [ "$1" = "log" ]; then exit 0; fi\nexec '${escaped}' "$@"\n`;
+  } else {
+    body = `#!/bin/sh\nfor a in "$@"; do if [ "$a" = "--diff-merges=first-parent" ]; then exit 129; fi; done\nexec '${escaped}' "$@"\n`;
+  }
+  writeFileSync(scriptPath, body);
+  chmodSync(scriptPath, 0o755);
+  return dir;
+}
+
+test("git log fallback distinguishes option failure, total failure, and successful empty output", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-gitfail-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  const agentDir = join(root, "agent");
+  initRepo(repo);
+  git(repo, ["checkout", "-q", "-b", "feature"]);
+  commitFile(repo, "feature.ts", "f\n", "feature", "2026-12-10T10:00:00Z");
+  git(repo, ["checkout", "-q", "main"]);
+  commitFile(repo, "main.ts", "m\n", "main", "2026-12-10T10:05:00Z");
+  git(repo, ["merge", "--no-ff", "-q", "feature", "-m", "merge feature"], {
+    GIT_AUTHOR_DATE: "2026-12-10T10:10:00Z",
+    GIT_COMMITTER_DATE: "2026-12-10T10:10:00Z",
+  });
+  const mergeSha = git(repo, ["rev-parse", "HEAD"]);
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const originalPath = process.env.PATH ?? "";
+  const withPath = (binDir: string) => {
+    process.env.PATH = `${binDir}:${originalPath}`;
+  };
+
+  try {
+    // Primary option fails; base log fallback succeeds.
+    withPath(writeFakeGit(join(root, "fake-option"), realGit, "exec"));
+    const fallbackCommits = readGitCommits(repo, 50);
+    assert.ok(fallbackCommits);
+    const fallbackMerge = fallbackCommits.find((c) => c.sha === mergeSha);
+    assert.ok(fallbackMerge, "fallback log still returns the merge commit");
+
+    // A successful command with empty output is [] rather than failure.
+    withPath(writeFakeGit(join(root, "fake-empty"), realGit, "empty"));
+    assert.deepEqual(readGitCommits(repo, 50), []);
+
+    // Both primary and fallback fail: null, and sync preserves git rows/fingerprint.
+    const first = syncProjectMemory({ cwd: repo, agentDir, syncGit: true });
+    const db = openMemoryDb(first.location.dbPath);
+    t.after(() => db.close());
+    const beforeCommits = db
+      .prepare("SELECT sha, files_json FROM git_commits ORDER BY sha")
+      .all() as Array<{ sha: string; files_json: string }>;
+    const beforeGitMilestones = db
+      .prepare("SELECT milestone_id, summary FROM milestones WHERE kind = 'git_commit' ORDER BY milestone_id")
+      .all();
+    const beforeGitFts = db
+      .prepare("SELECT doc_id, body FROM fts_docs WHERE scope = 'git' ORDER BY doc_id")
+      .all();
+    const beforeFingerprint = (
+      db.prepare("SELECT value FROM meta WHERE key = 'git_refs_fingerprint'").get() as
+        | { value: string }
+        | undefined
+    )?.value;
+    const newHead = commitFile(repo, "later.ts", "later\n", "later commit", "2026-12-10T10:20:00Z");
+
+    withPath(writeFakeGit(join(root, "fake-fail"), realGit, "fail"));
+    assert.equal(readGitCommits(repo, 50), null);
+    const failSync = syncProjectMemory({ cwd: repo, agentDir, syncGit: true });
+    assert.equal(failSync.stats.gitCommitsSynced, 0);
+    assert.deepEqual(
+      db.prepare("SELECT sha, files_json FROM git_commits ORDER BY sha").all(),
+      beforeCommits,
+    );
+    assert.deepEqual(
+      db.prepare("SELECT milestone_id, summary FROM milestones WHERE kind = 'git_commit' ORDER BY milestone_id").all(),
+      beforeGitMilestones,
+    );
+    assert.deepEqual(
+      db.prepare("SELECT doc_id, body FROM fts_docs WHERE scope = 'git' ORDER BY doc_id").all(),
+      beforeGitFts,
+    );
+    assert.equal(
+      (db.prepare("SELECT value FROM meta WHERE key = 'git_refs_fingerprint'").get() as { value: string }).value,
+      beforeFingerprint,
+    );
+
+    // Force with failed git log must also preserve existing git rows/fingerprint.
+    const failForce = syncProjectMemory({ cwd: repo, agentDir, syncGit: true, force: true });
+    assert.equal(failForce.stats.gitCommitsSynced, 0);
+    assert.deepEqual(
+      db.prepare("SELECT sha, files_json FROM git_commits ORDER BY sha").all(),
+      beforeCommits,
+    );
+    assert.equal(
+      (db.prepare("SELECT value FROM meta WHERE key = 'git_refs_fingerprint'").get() as { value: string }).value,
+      beforeFingerprint,
+    );
+
+    // Restoring git lets the next sync retry automatically and index the commit.
+    process.env.PATH = originalPath;
+    const recovered = syncProjectMemory({ cwd: repo, agentDir, syncGit: true });
+    assert.ok(recovered.stats.gitCommitsSynced >= 1);
+    const shas = (
+      db.prepare("SELECT sha FROM git_commits ORDER BY sha").all() as Array<{ sha: string }>
+    ).map((row) => row.sha);
+    assert.ok(shas.includes(newHead));
+    const recoveredFingerprint = (
+      db.prepare("SELECT value FROM meta WHERE key = 'git_refs_fingerprint'").get() as { value: string }
+    ).value;
+    assert.notEqual(recoveredFingerprint, beforeFingerprint);
+  } finally {
+    process.env.PATH = originalPath;
+  }
 });

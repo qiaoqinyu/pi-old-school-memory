@@ -269,8 +269,6 @@ export interface MemoryStatements {
   selectEntryLocatorAtSeq: StatementSync;
   selectSessionEntryGraph: StatementSync;
   updateEntryActive: StatementSync;
-  selectPinMilestonesBySession: StatementSync;
-  selectStandalonePinMilestones: StatementSync;
   selectEntrySeq: StatementSync;
   selectProvisionalSessionPins: StatementSync;
   selectProvisionalStandalonePins: StatementSync;
@@ -280,8 +278,6 @@ export interface MemoryStatements {
   selectMilestoneSupersedes: StatementSync;
   selectMilestoneForRestore: StatementSync;
   countSuperseders: StatementSync;
-  isMilestoneReferenced: StatementSync;
-  retargetSupersedes: StatementSync;
   updateMilestoneStatus: StatementSync;
   updateFtsStatusByDocId: StatementSync;
 }
@@ -393,16 +389,6 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
     updateEntryActive: db.prepare(
       "UPDATE entries SET is_active_branch = ? WHERE session_id = ? AND entry_id = ?",
     ),
-    selectPinMilestonesBySession: db.prepare(
-      "SELECT milestone_id FROM milestones WHERE session_id = ? AND milestone_id LIKE 'pin:%'",
-    ),
-    selectStandalonePinMilestones: db.prepare(
-      `SELECT milestone_id FROM milestones
-       WHERE session_id IS NULL
-         AND milestone_id LIKE 'pin:standalone:%'
-         AND kind = ?
-         AND summary = ?`,
-    ),
     selectEntrySeq: db.prepare(
       "SELECT seq FROM entries WHERE session_id = ? AND entry_id = ?",
     ),
@@ -445,12 +431,6 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
     ),
     countSuperseders: db.prepare(
       "SELECT COUNT(*) AS n FROM milestones WHERE supersedes_id = ? AND milestone_id != ?",
-    ),
-    isMilestoneReferenced: db.prepare(
-      "SELECT 1 AS found FROM milestones WHERE supersedes_id = ? AND milestone_id != ? LIMIT 1",
-    ),
-    retargetSupersedes: db.prepare(
-      "UPDATE milestones SET supersedes_id = ? WHERE supersedes_id = ? AND milestone_id != ?",
     ),
     updateMilestoneStatus: db.prepare(
       "UPDATE milestones SET status = ? WHERE milestone_id = ?",

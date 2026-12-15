@@ -89,6 +89,8 @@ export interface ParsedMilestone {
   files: string[];
   status?: NoteStatus;
   supersedesId?: string | null;
+  /** Stable L2 event identity for a pin created by the extension. */
+  pinId?: string | null;
 }
 
 export interface ParsedSessionFile {

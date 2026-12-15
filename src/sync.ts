@@ -221,13 +221,92 @@ function writeEntry(
   }
 }
 
+interface PendingPinNote {
+  note: ParsedMilestone;
+  sessionId: string | null;
+}
+
 interface SupersessionContext {
   affectedTargets: Set<string>;
   supersedesAliases: Map<string, string>;
+  /** L2-derived stable pinId -> real entry milestone id cache. */
+  pinIdMap: Map<string, string>;
+  /** Legacy/no-pinId notes eligible for one-to-one provisional pin cleanup. */
+  pendingPinNotes: PendingPinNote[];
 }
 
+const PIN_ID_MAP_META_KEY = "pin_id_map";
+
 function newSupersessionContext(): SupersessionContext {
-  return { affectedTargets: new Set(), supersedesAliases: new Map() };
+  return {
+    affectedTargets: new Set(),
+    supersedesAliases: new Map(),
+    pinIdMap: new Map(),
+    pendingPinNotes: [],
+  };
+}
+
+function parsePinIdMap(raw: string | null): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!raw) return result;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return result;
+    }
+    for (const [pinId, targetId] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      if (
+        typeof pinId === "string" &&
+        pinId &&
+        typeof targetId === "string" &&
+        targetId
+      ) {
+        result.set(pinId, targetId);
+      }
+    }
+  } catch {
+    // Corrupt cache is ignored; it is rebuilt from L2 notes.
+  }
+  return result;
+}
+
+function loadPinIdMapIntoContext(
+  db: DatabaseSync,
+  ctx: SupersessionContext,
+): void {
+  const loaded = parsePinIdMap(getMeta(db, PIN_ID_MAP_META_KEY));
+  for (const [pinId, targetId] of loaded) {
+    ctx.pinIdMap.set(pinId, targetId);
+    ctx.supersedesAliases.set(pinId, targetId);
+  }
+}
+
+function registerPinIdentities(
+  ctx: SupersessionContext,
+  milestones: ReadonlyArray<ParsedMilestone>,
+): void {
+  for (const ms of milestones) {
+    const pinId =
+      typeof ms.pinId === "string" && ms.pinId.trim() ? ms.pinId.trim() : null;
+    if (!pinId) continue;
+    if (ctx.pinIdMap.get(pinId) === ms.milestoneId) continue;
+    ctx.pinIdMap.set(pinId, ms.milestoneId);
+    ctx.supersedesAliases.set(pinId, ms.milestoneId);
+  }
+}
+
+function removePinMappingsForTargets(
+  ctx: SupersessionContext,
+  targetIds: ReadonlySet<string>,
+): void {
+  if (targetIds.size === 0) return;
+  for (const [pinId, targetId] of Array.from(ctx.pinIdMap.entries())) {
+    if (!targetIds.has(targetId)) continue;
+    ctx.pinIdMap.delete(pinId);
+    ctx.supersedesAliases.delete(pinId);
+  }
 }
 
 function resolveSupersedesAlias(
@@ -309,104 +388,161 @@ function pinTargetMatches(ms: ParsedMilestone, pin: ProvisionalPinRow): boolean 
   return true;
 }
 
-function consumePinsForNotes(
-  stmts: MemoryStatements,
-  notes: ReadonlyArray<ParsedMilestone>,
-  pins: ProvisionalPinRow[],
+function queueLegacyPinNote(
   ctx: SupersessionContext,
-  kind: "session" | "standalone",
+  note: ParsedMilestone,
+  sessionId: string | null,
 ): void {
-  if (notes.length === 0 || pins.length === 0) return;
-  for (const ms of notes) {
-    const candidateIndices: Array<{ index: number; referenced: boolean }> = [];
-    for (let i = 0; i < pins.length; i++) {
-      const pin = pins[i]!;
-      if (pin.kind !== ms.kind || pin.summary !== ms.summary) continue;
-      if (!pinTargetMatches(ms, pin)) continue;
-      const found = stmts.isMilestoneReferenced.get(
-        pin.milestone_id,
-        pin.milestone_id,
-      ) as { found?: number } | undefined;
-      const referenced = found !== undefined;
-      const pinEntry =
-        typeof pin.entry_id === "string" && pin.entry_id.trim()
-          ? pin.entry_id
-          : null;
-      const msEntry =
-        typeof ms.entryId === "string" && ms.entryId.trim()
-          ? ms.entryId
-          : null;
-      // Without an exact session anchor and target match, a referenced
-      // provisional ID is ambiguous; preserve it rather than orphan its
-      // supersedes_id reference.
-      const exactProven =
-        kind === "session" &&
-        pinEntry !== null &&
-        msEntry !== null &&
-        pinEntry === msEntry;
-      if (referenced && !exactProven) continue;
-      candidateIndices.push({ index: i, referenced });
-    }
-    if (candidateIndices.length === 0) continue;
-    candidateIndices.sort((a, b) => {
-      if (a.referenced !== b.referenced) return a.referenced ? 1 : -1;
-      const pa = pins[a.index]!;
-      const pb = pins[b.index]!;
-      return (
-        pa.timestamp.localeCompare(pb.timestamp) ||
-        pa.milestone_id.localeCompare(pb.milestone_id)
-      );
-    });
-    const chosenEntry = candidateIndices[0]!;
-    const pin = pins[chosenEntry.index]!;
-
-    addAffectedTarget(ctx, pin.supersedes_id);
-    removeMilestoneAndFts(stmts, pin.milestone_id);
-    if (chosenEntry.referenced) {
-      stmts.retargetSupersedes.run(
-        ms.milestoneId,
-        pin.milestone_id,
-        pin.milestone_id,
-      );
-    }
-    ctx.supersedesAliases.set(pin.milestone_id, ms.milestoneId);
-    pins.splice(chosenEntry.index, 1);
+  if (!isNoteKind(note.kind)) return;
+  const pinId =
+    typeof note.pinId === "string" && note.pinId.trim() ? note.pinId.trim() : null;
+  if (pinId) {
+    // Stable L2 pin identity is handled exactly through the pinId map; never
+    // fall back to fuzzy same-text consumption for these notes.
+    registerPinIdentities(ctx, [note]);
+    return;
   }
+  ctx.pendingPinNotes.push({ note, sessionId });
 }
 
-function consumeProvisionalSessionPins(
+function processPinIdentitiesAndReconcile(
+  db: DatabaseSync,
   stmts: MemoryStatements,
-  sessionId: string,
-  notes: ReadonlyArray<ParsedMilestone>,
   ctx: SupersessionContext,
+  notesLogPaths: string[],
 ): void {
-  if (notes.length === 0) return;
-  const pins = stmts.selectProvisionalSessionPins.all(
-    sessionId,
-  ) as ProvisionalPinRow[];
-  consumePinsForNotes(stmts, notes, pins, ctx, "session");
-}
+  runInTransaction(db, () => {
+    const existingMilestones = new Set(
+      (
+        db
+          .prepare("SELECT milestone_id FROM milestones")
+          .all() as Array<{ milestone_id: string }>
+      ).map((row) => row.milestone_id),
+    );
+    for (const [pinId, targetId] of Array.from(ctx.pinIdMap.entries())) {
+      if (!existingMilestones.has(targetId)) {
+        ctx.pinIdMap.delete(pinId);
+        ctx.supersedesAliases.delete(pinId);
+      } else {
+        ctx.supersedesAliases.set(pinId, targetId);
+      }
+    }
 
-function consumeProvisionalStandalonePins(
-  stmts: MemoryStatements,
-  notes: ReadonlyArray<ParsedMilestone>,
-  ctx: SupersessionContext,
-): void {
-  if (notes.length === 0) return;
-  const pins = stmts.selectProvisionalStandalonePins.all() as ProvisionalPinRow[];
-  consumePinsForNotes(stmts, notes, pins, ctx, "standalone");
-}
+    const referencedPinIds = new Set<string>();
+    for (const row of db
+      .prepare(
+        "SELECT DISTINCT supersedes_id FROM milestones WHERE supersedes_id IS NOT NULL AND supersedes_id != '' AND supersedes_id LIKE 'pin:%'",
+      )
+      .all() as Array<{ supersedes_id: string }>) {
+      referencedPinIds.add(row.supersedes_id);
+    }
 
-function removeObsoleteStandalonePins(
-  stmts: MemoryStatements,
-  milestones: ReadonlyArray<ParsedMilestone>,
-  ctx: SupersessionContext,
-): void {
-  consumeProvisionalStandalonePins(
-    stmts,
-    milestones.filter((ms) => isNoteKind(ms.kind)),
-    ctx,
-  );
+    const pinRows = db
+      .prepare(
+        `SELECT milestone_id, kind, timestamp, session_id, entry_id, git_branch,
+                commit_sha, title, summary, files_json, status, supersedes_id
+         FROM milestones
+         WHERE milestone_id LIKE 'pin:%'
+         ORDER BY timestamp ASC, milestone_id ASC`,
+      )
+      .all() as ProvisionalPinRow[];
+
+    // A provisional pin whose exact ID is carried by an L2 note is proven to be
+    // the same identity; remove it in favor of the real entry milestone.
+    const remainingPins: ProvisionalPinRow[] = [];
+    for (const pin of pinRows) {
+      if (ctx.pinIdMap.has(pin.milestone_id)) {
+        addAffectedTarget(ctx, pin.supersedes_id);
+        removeMilestoneAndFts(stmts, pin.milestone_id);
+      } else {
+        remainingPins.push(pin);
+      }
+    }
+
+    const isProtectedLegacyPin = (pin: ProvisionalPinRow): boolean =>
+      pin.milestone_id.startsWith("pin:") &&
+      referencedPinIds.has(pin.milestone_id) &&
+      !ctx.pinIdMap.has(pin.milestone_id);
+
+    for (const { note, sessionId } of ctx.pendingPinNotes) {
+      if (note.pinId) continue;
+      const sessionIndices: number[] = [];
+      const standaloneIndices: number[] = [];
+      for (let i = 0; i < remainingPins.length; i++) {
+        const pin = remainingPins[i]!;
+        if (pin.kind !== note.kind || pin.summary !== note.summary) continue;
+        if (!pinTargetMatches(note, pin)) continue;
+        if (pin.session_id === null) {
+          standaloneIndices.push(i);
+        } else if (sessionId !== null && pin.session_id === sessionId) {
+          sessionIndices.push(i);
+        }
+      }
+
+      // A note may consume at most one source pool. Prefer the explicit
+      // session pool over standalone fallback candidates.
+      const rawPool = sessionIndices.length > 0 ? sessionIndices : standaloneIndices;
+      const available = rawPool.filter(
+        (idx) => !isProtectedLegacyPin(remainingPins[idx]!),
+      );
+      if (available.length === 0) continue;
+      const exactEntry = (pin: ProvisionalPinRow): boolean => {
+        const pinEntry =
+          typeof pin.entry_id === "string" && pin.entry_id.trim()
+            ? pin.entry_id.trim()
+            : null;
+        const noteEntry =
+          typeof note.entryId === "string" && note.entryId.trim()
+            ? note.entryId.trim()
+            : null;
+        return pinEntry !== null && noteEntry !== null && pinEntry === noteEntry;
+      };
+      available.sort((a, b) => {
+        const pa = remainingPins[a]!;
+        const pb = remainingPins[b]!;
+        const ea = exactEntry(pa) ? 0 : 1;
+        const eb = exactEntry(pb) ? 0 : 1;
+        if (ea !== eb) return ea - eb;
+        return (
+          pa.timestamp.localeCompare(pb.timestamp) ||
+          pa.milestone_id.localeCompare(pb.milestone_id)
+        );
+      });
+      const chosenIndex = available[0]!;
+      const pin = remainingPins[chosenIndex]!;
+      addAffectedTarget(ctx, pin.supersedes_id);
+      removeMilestoneAndFts(stmts, pin.milestone_id);
+      remainingPins.splice(chosenIndex, 1);
+    }
+
+    // Resolve every supersedes reference through the L2-derived pinId cache
+    // before reconciliation so tail, rewrite, force and rebuild agree.
+    for (const [pinId, targetId] of ctx.pinIdMap.entries()) {
+      db.prepare(
+        "UPDATE milestones SET supersedes_id = ? WHERE supersedes_id = ? AND milestone_id != ?",
+      ).run(targetId, pinId, pinId);
+    }
+
+    const serializedMap = JSON.stringify(
+      Object.fromEntries(
+        Array.from(ctx.pinIdMap.entries()).sort(([a], [b]) =>
+          a.localeCompare(b),
+        ),
+      ),
+    );
+    if (getMeta(db, PIN_ID_MAP_META_KEY) !== serializedMap) {
+      setMeta(db, PIN_ID_MAP_META_KEY, serializedMap);
+    }
+
+    restoreOrphanedSupersessionTargets(
+      db,
+      stmts,
+      ctx,
+      notesLogPaths,
+    );
+    ctx.affectedTargets.clear();
+    reconcileSupersessions(db, true);
+  });
 }
 
 function writeMilestone(
@@ -698,15 +834,11 @@ function applySessionTailIntoDb(
     if (row) seqByEntryId.set(entryId, row.seq);
   }
 
-  const tailNotes = tail.milestones.filter((ms) => isNoteKind(ms.kind));
-  if (tailNotes.length > 0) {
-    consumeProvisionalSessionPins(
-      stmts,
-      prev.sessionId,
-      tailNotes,
-      supersessionCtx,
-    );
-    removeObsoleteStandalonePins(stmts, tail.milestones, supersessionCtx);
+  registerPinIdentities(supersessionCtx, tail.milestones);
+  for (const ms of tail.milestones) {
+    if (isNoteKind(ms.kind)) {
+      queueLegacyPinNote(supersessionCtx, ms, prev.sessionId);
+    }
   }
 
   for (const ms of tail.milestones) {
@@ -833,9 +965,11 @@ function indexFullSessionIntoDb(
       indexedBefore.add(row.milestone_id);
     }
     collectSessionSupersedesTargets(stmts, supersessionCtx, parsed.sessionId);
+    removePinMappingsForTargets(supersessionCtx, indexedBefore);
     deleteSessionData(stmts, parsed.sessionId, true);
   }
 
+  registerPinIdentities(supersessionCtx, parsed.milestones);
   writeSessionRow(stmts, parsed, effectiveBranch, mtimeMs, fileSize, syncedAt);
 
   const seqByEntryId = new Map<string, number>();
@@ -850,18 +984,8 @@ function indexFullSessionIntoDb(
   const newNoteMilestones = noteMilestones.filter(
     (ms) => !indexedBefore.has(ms.milestoneId),
   );
-  if (newNoteMilestones.length > 0) {
-    consumeProvisionalSessionPins(
-      stmts,
-      parsed.sessionId,
-      newNoteMilestones,
-      supersessionCtx,
-    );
-    removeObsoleteStandalonePins(
-      stmts,
-      newNoteMilestones,
-      supersessionCtx,
-    );
+  for (const ms of newNoteMilestones) {
+    queueLegacyPinNote(supersessionCtx, ms, parsed.sessionId);
   }
 
   for (const ms of parsed.milestones) {
@@ -1019,10 +1143,12 @@ function readSessionNoteDeclaredStatus(
   if (raw === null) return null;
   try {
     const rec = JSON.parse(raw) as {
+      id?: unknown;
       type?: string;
       customType?: string;
       data?: unknown;
     };
+    if (rec.id !== entryId) return null;
     if (
       rec.type !== "custom" ||
       (rec.customType !== MEMORY_NOTE_CUSTOM_TYPE &&
@@ -1116,6 +1242,7 @@ function syncProjectMemoryOnDb(
   const force = options.force === true;
   const stmts = prepareMemoryStatements(db);
   const supersessionCtx = newSupersessionContext();
+  loadPinIdMapIntoContext(db, supersessionCtx);
 
   // 1. Register discovered worktrees + any explicit session dirs (skip write tx if unchanged)
   const existingWorktrees = new Map<
@@ -1283,6 +1410,9 @@ function syncProjectMemoryOnDb(
         .all() as Array<{ milestone_id: string }>) {
         forceIndexedMilestoneIds.add(row.milestone_id);
       }
+      supersessionCtx.pinIdMap.clear();
+      supersessionCtx.supersedesAliases.clear();
+      db.prepare("DELETE FROM meta WHERE key = ?").run(PIN_ID_MAP_META_KEY);
       db.exec("DELETE FROM entries;");
       db.exec("DELETE FROM sessions;");
       db.exec(
@@ -1448,7 +1578,12 @@ function syncProjectMemoryOnDb(
     });
   }
 
-  reconcileSupersessions(db);
+  processPinIdentitiesAndReconcile(
+    db,
+    stmts,
+    supersessionCtx,
+    notesLogPaths,
+  );
 
   // 4. Incrementally sync git commits when refs change
   let gitCommitsSynced = 0;
@@ -1460,10 +1595,12 @@ function syncProjectMemoryOnDb(
         location.cwd,
         options.maxGitCommits ?? 1000,
       );
-      runInTransaction(db, () => {
-        gitCommitsSynced = indexGitCommitsIntoDb(db, stmts, commits, force);
-        setMeta(db, "git_refs_fingerprint", fingerprint);
-      });
+      if (commits !== null) {
+        runInTransaction(db, () => {
+          gitCommitsSynced = indexGitCommitsIntoDb(db, stmts, commits, force);
+          setMeta(db, "git_refs_fingerprint", fingerprint);
+        });
+      }
     }
   }
 

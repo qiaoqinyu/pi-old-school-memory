@@ -492,6 +492,10 @@ function normalizeScannedRecord(params: {
       typeof data.status === "string" && isNoteStatus(data.status)
         ? data.status
         : "active";
+    const notePinId =
+      typeof data.pinId === "string" && data.pinId.trim()
+        ? data.pinId.trim()
+        : null;
     textContent = noteText;
     targetFiles = noteFiles;
     if (noteText) {
@@ -508,6 +512,7 @@ function normalizeScannedRecord(params: {
         files: noteFiles,
         status: noteStatus,
         supersedesId: noteSupersedes,
+        ...(notePinId ? { pinId: notePinId } : {}),
       };
     }
   }

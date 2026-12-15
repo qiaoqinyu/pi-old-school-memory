@@ -1,4 +1,5 @@
-import { posix } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { join, posix } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   openReadOnlyMemoryDb,
@@ -148,6 +149,18 @@ function pathWithin(child: string, parent: string): boolean {
   return child.startsWith(`${parent}/`);
 }
 
+function normalizeAbsolutePath(filePath: string): string {
+  return posix.normalize(filePath.trim().replace(/\\/g, "/")).replace(/\/+$/, "") || "/";
+}
+
+function realPathAlias(filePath: string): string | null {
+  try {
+    return normalizeAbsolutePath(realpathSync(filePath));
+  } catch {
+    return null;
+  }
+}
+
 function knownWorktreeRoots(db: DatabaseSync): string[] {
   const rows = db
     .prepare("SELECT cwd FROM worktrees")
@@ -156,31 +169,66 @@ function knownWorktreeRoots(db: DatabaseSync): string[] {
   for (const row of rows) {
     const slashed = row.cwd.trim().replace(/\\/g, "/");
     if (!slashed) continue;
-    const root = posix.normalize(slashed).replace(/\/+$/, "") || "/";
-    normalized.add(root);
+    normalized.add(normalizeAbsolutePath(slashed));
   }
   const roots = Array.from(normalized);
-  // A sync launched from a nested subdirectory can register that cwd as a
-  // worktree entry. It is not a repository root when a parent root is known.
-  return roots.filter(
-    (root) => !roots.some((other) => other !== root && pathWithin(root, other)),
-  );
+  // A sync launched from a nested subdirectory can register that ordinary cwd
+  // as a worktree entry; drop it when an existing parent root is known. Real
+  // nested worktrees (with their own .git) and historical/simulated roots stay.
+  const retained = roots.filter((root) => {
+    if (!existsSync(root) || existsSync(join(root, ".git"))) return true;
+    return !roots.some((other) => other !== root && pathWithin(root, other));
+  });
+  const withAliases = new Set<string>();
+  for (const root of retained) {
+    withAliases.add(root);
+    const physical = realPathAlias(root);
+    if (physical) withAliases.add(physical);
+  }
+  return Array.from(withAliases);
+}
+
+function physicalPathAlias(absolutePath: string): string | null {
+  let candidate = absolutePath;
+  const remainder: string[] = [];
+  for (;;) {
+    try {
+      const physical = normalizeAbsolutePath(realpathSync(candidate));
+      return remainder.length > 0
+        ? normalizeAbsolutePath(posix.join(physical, ...remainder.reverse()))
+        : physical;
+    } catch {
+      if (candidate === "/") return null;
+      const slash = candidate.lastIndexOf("/");
+      if (slash < 0) return null;
+      const segment = candidate.slice(slash + 1);
+      if (segment) remainder.push(segment);
+      const parent = candidate.slice(0, slash) || "/";
+      candidate = parent;
+    }
+  }
 }
 
 function normalizeNoteFile(filePath: string, roots: string[]): string {
   const trimmed = filePath.trim().replace(/\\/g, "/");
   if (!trimmed) return "";
   if (trimmed.startsWith("/")) {
-    const absolute = posix.normalize(trimmed).replace(/\/+$/, "") || "/";
-    let bestRoot: string | null = null;
-    for (const root of roots) {
-      if (absolute === root || pathWithin(absolute, root)) {
-        if (!bestRoot || root.length > bestRoot.length) bestRoot = root;
+    const lexical = normalizeAbsolutePath(trimmed);
+    const candidates = [lexical];
+    const physical = physicalPathAlias(lexical);
+    if (physical && physical !== lexical) candidates.push(physical);
+    let best: { candidate: string; root: string } | null = null;
+    for (const candidate of candidates) {
+      for (const root of roots) {
+        if (candidate === root || pathWithin(candidate, root)) {
+          if (!best || root.length > best.root.length) {
+            best = { candidate, root };
+          }
+        }
       }
     }
-    if (!bestRoot) return absolute;
-    const relative = absolute.slice(bestRoot.length).replace(/^\/+/, "");
-    return relative;
+    if (!best) return lexical;
+    return best.candidate.slice(best.root.length).replace(/^\/+/, "");
   }
   return normalizeRelPath(trimmed);
 }
@@ -1149,6 +1197,7 @@ export interface PinNoteParams {
   commitSha?: string | null;
   supersedesId?: string | null;
   status?: NoteStatus;
+  pinId?: string | null;
 }
 
 export function insertPinNote(
@@ -1157,7 +1206,9 @@ export function insertPinNote(
 ): { milestoneId: string; timestamp: string } {
   const timestamp = new Date().toISOString();
   const suffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const milestoneId = `pin:${params.sessionId ?? "standalone"}:${params.entryId ?? suffix}:${suffix}`;
+  const milestoneId =
+    params.pinId?.trim() ||
+    `pin:${params.sessionId ?? "standalone"}:${params.entryId ?? suffix}:${suffix}`;
   const title = `[${params.kind}] ${firstLine(params.text, 100)}`;
   const filesJson = JSON.stringify(params.files ?? []);
   const status: NoteStatus = params.status ?? "active";

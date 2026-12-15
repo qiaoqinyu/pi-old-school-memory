@@ -287,7 +287,10 @@ export function getGitRefsFingerprint(cwd: string): string | null {
 const RECORD_SEP = "\x1e";
 const FIELD_SEP = "\x1f";
 
-export function readGitCommits(cwd: string, maxCommits = 1000): GitCommitRecord[] {
+export function readGitCommits(
+  cwd: string,
+  maxCommits = 1000,
+): GitCommitRecord[] | null {
   const format = [
     "%H",
     "%h",
@@ -305,7 +308,7 @@ export function readGitCommits(cwd: string, maxCommits = 1000): GitCommitRecord[
     "--name-only",
     `--format=${RECORD_SEP}${format}${FIELD_SEP}`,
   ];
-  let output = runGit(
+  const primary = runGit(
     cwd,
     [
       "log",
@@ -317,10 +320,15 @@ export function readGitCommits(cwd: string, maxCommits = 1000): GitCommitRecord[
     ],
     10000,
   );
-  if (output === null) {
+  let output: string;
+  if (primary !== null) {
+    output = primary;
+  } else {
     // Older Git may not understand --diff-merges=first-parent. Retry without
     // caching the failure; commits still keep --all traversal and unique SHAs.
-    output = runGit(cwd, baseLogArgs, 10000);
+    const fallback = runGit(cwd, baseLogArgs, 10000);
+    if (fallback === null) return null;
+    output = fallback;
   }
 
   if (!output) {
