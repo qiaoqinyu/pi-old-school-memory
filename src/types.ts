@@ -56,7 +56,9 @@ export interface ParsedSessionEntry {
   isError: boolean;
   errorSummary: string;
   model: string | null;
-  rawJson: string;
+  byteOffset: number;
+  byteLength: number;
+  lineHash: string;
 }
 
 export interface ParsedMilestone {
@@ -85,6 +87,9 @@ export interface ParsedSessionFile {
   branchCount: number;
   firstUserMsg: string | null;
   touchedFiles: string[];
+  syncedByteOffset: number;
+  firstEntryHash: string | null;
+  lastEntryHash: string | null;
   entries: ParsedSessionEntry[];
   milestones: ParsedMilestone[];
 }

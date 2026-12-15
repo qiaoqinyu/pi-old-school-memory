@@ -31,8 +31,9 @@ Usage: pi-memory <command> [options]
 Read
   where                                  print the database path for this directory
   sessions [--branch B] [--file F] [--since D] [--until D] [--limit N]
-  search <query...> [--scope S] [--session ID] [--since D] [--until D]
-                    [--active-only] [--limit N]
+  search <query...> [--queries "q1|q2"] [--q Q ...] [--scope S] [--session ID]
+                    [--branch B] [--file F] [--since D] [--until D]
+                    [--include-thinking] [--active-only] [--limit N]
                     scope: all|dialogue|thinking|tool|summary|note|git
   read <session-id> [--entry ID] [--from N] [--to N] [--window N]
                     [--mode window|branch] [--thinking] [--raw]
@@ -74,6 +75,9 @@ function main(): void {
       limit: { type: "string" },
       scope: { type: "string" },
       session: { type: "string" },
+      queries: { type: "string" },
+      q: { type: "string", multiple: true },
+      "include-thinking": { type: "boolean" },
       "active-only": { type: "boolean" },
       entry: { type: "string" },
       from: { type: "string" },
@@ -154,10 +158,25 @@ function main(): void {
   }
 
   let searchQuery = "";
+  let searchQueries: string[] = [];
   let searchScope: SearchScope | undefined;
   if (command === "search") {
     searchQuery = args.join(" ").trim();
-    if (!searchQuery) fail("search needs a query");
+    if (values.queries) {
+      for (const part of values.queries.split("|")) {
+        const t = part.trim();
+        if (t) searchQueries.push(t);
+      }
+    }
+    if (Array.isArray(values.q)) {
+      for (const part of values.q) {
+        const t = part.trim();
+        if (t) searchQueries.push(t);
+      }
+    }
+    if (!searchQuery && searchQueries.length === 0) {
+      fail("search needs a query (positional, --q, or --queries)");
+    }
     if (values.scope !== undefined) {
       if (!isSearchScope(values.scope)) {
         fail(`--scope expects one of: ${SEARCH_SCOPES.join(", ")}`);
@@ -191,11 +210,15 @@ function main(): void {
       case "search":
         print(
           searchMemory(db, {
-            query: searchQuery,
+            query: searchQuery || undefined,
+            queries: searchQueries.length > 0 ? searchQueries : undefined,
             scope: searchScope,
+            branch: values.branch,
+            file: values.file,
             sessionId: values.session,
             since: values.since,
             until: values.until,
+            includeThinking: values["include-thinking"] === true,
             includeAbandonedBranches: values["active-only"] !== true,
             limit: toInt(values.limit, "limit"),
           }),

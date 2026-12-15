@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { resolveDbPath } from "./paths.ts";
 import type { GitCommitRecord, ProjectLocation } from "./types.ts";
 
@@ -69,8 +70,59 @@ export function resolveProjectLocation(cwd: string): ProjectLocation {
   };
 }
 
-/** Current branch name, or `detached@<short-sha>`. One git call on the fast path. */
+function findGitDir(startCwd: string): string | null {
+  let dir = resolve(startCwd);
+  for (;;) {
+    const dotGit = join(dir, ".git");
+    let st;
+    try {
+      st = statSync(dotGit);
+    } catch {
+      st = null;
+    }
+    if (st) {
+      if (st.isDirectory()) return dotGit;
+      if (st.isFile()) {
+        try {
+          const content = readFileSync(dotGit, "utf8").trim();
+          const match = /^gitdir:\s*(.+)$/i.exec(content);
+          if (match) {
+            return resolve(dir, match[1]!.trim());
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * Current branch name, or `detached@<short-sha>`. Reads `.git/HEAD` directly
+ * (including linked worktrees) to avoid spawning git on the hot path, falling
+ * back to git CLI for detached/packed/unusual states.
+ */
 export function readCurrentBranch(cwd: string): string | null {
+  if (!process.env.GIT_DIR) {
+    const gitDir = findGitDir(cwd);
+    if (gitDir) {
+      try {
+        const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+        if (head.startsWith("ref: refs/heads/")) {
+          const branch = head.slice("ref: refs/heads/".length).trim();
+          if (branch) return branch;
+        } else if (/^[0-9a-f]{7,40}$/i.test(head)) {
+          return `detached@${head.slice(0, 7)}`;
+        }
+      } catch {
+        // Fall through to git CLI below
+      }
+    }
+  }
+
   const branchRaw = runGit(cwd, ["symbolic-ref", "--short", "HEAD"]);
   if (branchRaw) return branchRaw.trim() || null;
 

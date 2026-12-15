@@ -308,19 +308,39 @@ export function registerMemoryExtension(
     name: "memory_search",
     label: "Memory: Search",
     description:
-      "Full-text search (SQLite FTS5 trigram + short-term fallback for 1-2 char CJK/English queries) across all project sessions, abandoned branches, compaction/branch summaries, pinned notes, tool errors, and git commits. Returns high-scent snippets with sessionId and entryId for follow-up `memory_read`.",
+      "Full-text search (SQLite FTS5 porter unicode61 + CJK 1+2-gram indexing, multi-query RRF, and substring fallback) across project sessions, abandoned branches, compaction/branch summaries, pinned notes, tool errors, and git commits. Excludes thinking blocks by default when scope='all' unless include_thinking=true. Returns ranked hits with seq, role, gitBranch, score, sessionId, and entryId for follow-up `memory_read`.",
     parameters: toolParameters({
       type: "object",
       properties: {
         query: {
           type: "string",
-          description: "Search keywords (supports Chinese and English).",
+          description:
+            "Search keywords (supports Chinese and English). Required unless `queries` is provided.",
+        },
+        queries: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional list of query variants fused with Reciprocal Rank Fusion (RRF), e.g. bilingual aliases.",
         },
         scope: {
           type: "string",
           enum: [...SEARCH_SCOPES],
           description:
-            "Filter search scope (default 'all'). Use 'dialogue' for conversation, 'summary' for compaction/abandoned-branch summaries, 'note' for pinned decisions/ideas, 'git' for commit history, 'tool' for touched files and tool errors.",
+            "Filter search scope (default 'all', which excludes thinking unless include_thinking=true). Use 'dialogue' for conversation, 'thinking' for reasoning blocks, 'summary' for compaction/abandoned-branch summaries, 'note' for pinned decisions/ideas, 'git' for commit history, 'tool' for touched files and tool errors.",
+        },
+        branch: {
+          type: "string",
+          description: "Optional substring filter on git branch name.",
+        },
+        file: {
+          type: "string",
+          description: "Optional substring filter on touched file paths.",
+        },
+        include_thinking: {
+          type: "boolean",
+          description:
+            "Include assistant thinking blocks when scope is 'all' (default false).",
         },
         include_abandoned_branches: {
           type: "boolean",
@@ -344,23 +364,40 @@ export function registerMemoryExtension(
           description: "Maximum hits to return (default 15, max 50).",
         },
       },
-      required: ["query"],
       additionalProperties: false,
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const p = (params ?? {}) as {
-        query: string;
+        query?: string;
+        queries?: string[];
         scope?: SearchScope;
+        branch?: string;
+        file?: string;
+        include_thinking?: boolean;
         include_abandoned_branches?: boolean;
         session_id?: string;
         since?: string;
         until?: string;
         limit?: number;
       };
+      const hasQuery = typeof p.query === "string" && p.query.trim().length > 0;
+      const hasQueries =
+        Array.isArray(p.queries) &&
+        p.queries.some((q) => typeof q === "string" && q.trim().length > 0);
+      if (!hasQuery && !hasQueries) {
+        throw new Error(
+          "memory_search requires a non-empty `query` or `queries` parameter.",
+        );
+      }
+
       return withSyncedDb(ctx, {}, (db) => {
         const hits = searchMemory(db, {
           query: p.query,
+          queries: p.queries,
           scope: p.scope,
+          branch: p.branch,
+          file: p.file,
+          includeThinking: p.include_thinking,
           includeAbandonedBranches: p.include_abandoned_branches,
           sessionId: p.session_id,
           since: p.since,
@@ -368,7 +405,12 @@ export function registerMemoryExtension(
           limit: p.limit,
         });
         return jsonToolResult(
-          { query: p.query, count: hits.length, hits },
+          {
+            query: p.query,
+            ...(p.queries ? { queries: p.queries } : {}),
+            count: hits.length,
+            hits,
+          },
           { count: hits.length },
         );
       });

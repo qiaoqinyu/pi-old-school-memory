@@ -1,8 +1,19 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { getMeta, openMemoryDb, runInTransaction, setMeta, compactMemoryDb, prepareMemoryStatements } from "./db.ts";
-import type { MemoryStatements } from "./db.ts";
+import {
+  compactMemoryDb,
+  deleteFtsByDocId,
+  deleteFtsBySession,
+  deleteFtsByWhere,
+  getMeta,
+  openMemoryDb,
+  prepareMemoryStatements,
+  runInTransaction,
+  setMeta,
+  upsertFtsDoc,
+  type MemoryStatements,
+} from "./db.ts";
 import {
   getGitRefsFingerprint,
   readGitCommits,
@@ -11,13 +22,23 @@ import {
 import { findLegacyDatabases, importLegacyDatabases } from "./legacy.ts";
 import { ingestNoteLogs, notesLogPath } from "./notes.ts";
 import { ensureDatabaseIgnored, getPiSessionDir } from "./paths.ts";
-import { parseSessionJsonlFile } from "./session-parser.ts";
-import type {
-  GitCommitRecord,
-  ParsedSessionEntry,
-  ParsedSessionFile,
-  ProjectLocation,
-  SyncStats,
+import {
+  computeActiveBranchState,
+  firstLine,
+  hashRawLine,
+  parseSessionJsonlFile,
+  parseSessionTail,
+  readRawLineAtOffset,
+  type ParsedTailResult,
+} from "./session-parser.ts";
+import {
+  isNoteKind,
+  type GitCommitRecord,
+  type ParsedMilestone,
+  type ParsedSessionEntry,
+  type ParsedSessionFile,
+  type ProjectLocation,
+  type SyncStats,
 } from "./types.ts";
 
 export interface SyncOptions {
@@ -42,9 +63,21 @@ function listJsonlFiles(dir: string): string[] {
   }
 }
 
+function parseJsonStringArray(json: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 interface SessionWriteContext {
   sessionId: string;
   startedAt: string | null;
+  gitBranch: string | null;
 }
 
 function writeSessionRow(
@@ -71,6 +104,9 @@ function writeSessionRow(
     JSON.stringify(parsed.touchedFiles),
     mtimeMs,
     fileSize,
+    parsed.syncedByteOffset,
+    parsed.firstEntryHash ?? "",
+    parsed.lastEntryHash ?? "",
     syncedAt,
   );
 }
@@ -80,6 +116,7 @@ function writeEntry(
   ctx: SessionWriteContext,
   entry: ParsedSessionEntry,
 ): void {
+  const filesJson = JSON.stringify(entry.targetFiles);
   stmts.insertEntry.run(
     ctx.sessionId,
     entry.seq,
@@ -92,14 +129,15 @@ function writeEntry(
     entry.textContent,
     entry.thinkingContent,
     entry.toolName,
-    JSON.stringify(entry.targetFiles),
+    filesJson,
     entry.isError ? 1 : 0,
     entry.errorSummary,
     entry.model,
-    entry.rawJson,
+    entry.byteOffset,
+    entry.byteLength,
+    entry.lineHash,
   );
 
-  const activeFlag = entry.isActiveBranch ? "1" : "0";
   const ts = entry.timestamp ?? ctx.startedAt ?? "";
 
   // High-signal dialogue FTS (user / assistant / custom_message)
@@ -109,30 +147,38 @@ function writeEntry(
       entry.role === "assistant" ||
       entry.role === "custom")
   ) {
-    stmts.insertFts.run(
-      `entry:${ctx.sessionId}:${entry.entryId}`,
-      "dialogue",
-      ctx.sessionId,
-      entry.entryId,
-      ts,
-      activeFlag,
-      entry.role ?? "",
-      entry.textContent,
-    );
+    upsertFtsDoc(stmts, {
+      docId: `entry:${ctx.sessionId}:${entry.entryId}`,
+      scope: "dialogue",
+      sessionId: ctx.sessionId,
+      entryId: entry.entryId,
+      seq: entry.seq,
+      role: entry.role,
+      gitBranch: ctx.gitBranch,
+      timestamp: ts,
+      isActiveBranch: entry.isActiveBranch,
+      filesJson,
+      title: entry.role ?? "",
+      body: entry.textContent,
+    });
   }
 
   // Thinking blocks indexed under separate 'thinking' scope
   if (entry.thinkingContent.trim().length > 0) {
-    stmts.insertFts.run(
-      `thinking:${ctx.sessionId}:${entry.entryId}`,
-      "thinking",
-      ctx.sessionId,
-      entry.entryId,
-      ts,
-      activeFlag,
-      "thinking",
-      entry.thinkingContent,
-    );
+    upsertFtsDoc(stmts, {
+      docId: `thinking:${ctx.sessionId}:${entry.entryId}`,
+      scope: "thinking",
+      sessionId: ctx.sessionId,
+      entryId: entry.entryId,
+      seq: entry.seq,
+      role: entry.role,
+      gitBranch: ctx.gitBranch,
+      timestamp: ts,
+      isActiveBranch: entry.isActiveBranch,
+      filesJson,
+      title: "thinking",
+      body: entry.thinkingContent,
+    });
   }
 
   // Tool calls (names + touched files + errors only — no noisy raw stdout)
@@ -148,22 +194,66 @@ function writeEntry(
       .join("\n");
 
     if (toolBody) {
-      stmts.insertFts.run(
-        `tool:${ctx.sessionId}:${entry.entryId}`,
-        "tool",
-        ctx.sessionId,
-        entry.entryId,
-        ts,
-        activeFlag,
-        entry.toolName ?? "tool",
-        toolBody,
-      );
+      upsertFtsDoc(stmts, {
+        docId: `tool:${ctx.sessionId}:${entry.entryId}`,
+        scope: "tool",
+        sessionId: ctx.sessionId,
+        entryId: entry.entryId,
+        seq: entry.seq,
+        role: entry.role,
+        gitBranch: ctx.gitBranch,
+        timestamp: ts,
+        isActiveBranch: entry.isActiveBranch,
+        filesJson,
+        title: entry.toolName ?? "tool",
+        body: toolBody,
+      });
     }
   }
 }
 
-// SQLite caps bound parameters per statement; a large /tree switch or a session
-// with many milestones must not exceed it.
+function writeMilestone(
+  stmts: MemoryStatements,
+  ms: ParsedMilestone,
+  sessionId: string,
+  effectiveBranch: string | null,
+  seqByEntryId?: ReadonlyMap<string, number>,
+): void {
+  const msBranch = ms.gitBranch ?? effectiveBranch;
+  const filesJson = JSON.stringify(ms.files);
+  stmts.upsertMilestone.run(
+    ms.milestoneId,
+    ms.kind,
+    ms.timestamp,
+    ms.sessionId,
+    ms.entryId,
+    msBranch,
+    ms.commitSha,
+    ms.title,
+    ms.summary,
+    filesJson,
+  );
+
+  upsertFtsDoc(stmts, {
+    docId: `milestone:${ms.milestoneId}`,
+    scope:
+      ms.kind === "compaction" || ms.kind === "branch_summary"
+        ? "summary"
+        : "note",
+    sessionId,
+    entryId: ms.entryId ?? "",
+    seq: ms.entryId ? (seqByEntryId?.get(ms.entryId) ?? null) : null,
+    role: ms.kind,
+    gitBranch: msBranch,
+    timestamp: ms.timestamp,
+    isActiveBranch: true,
+    filesJson,
+    title: ms.title,
+    body: ms.summary,
+  });
+}
+
+// SQLite caps bound parameters per statement; a large /tree switch must not exceed it.
 const MAX_IN_LIST = 500;
 
 function forEachChunk<T>(items: T[], fn: (chunk: T[]) => void): void {
@@ -175,33 +265,104 @@ function forEachChunk<T>(items: T[], fn: (chunk: T[]) => void): void {
 interface ExistingSessionInfo {
   sessionId: string;
   gitBranch: string | null;
+  sessionName: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
   entryCount: number;
+  turnCount: number;
+  branchCount: number;
+  firstUserMsg: string | null;
+  touchedFilesJson: string;
   mtimeMs: number;
   fileSize: number;
+  syncedByteOffset: number;
+  firstEntryHash: string;
+  lastEntryHash: string;
+}
+
+interface EntryLocatorRow {
+  entry_id: string;
+  byte_offset: number;
+  byte_length: number;
+  line_hash: string;
+  is_active_branch: number;
 }
 
 const SESSION_BATCH_SIZE = 20;
 
 /**
- * Raw line stored at `seq`. Comparing the whole line rather than the entry id also
- * catches rewritten legacy logs, whose synthetic `seq_N` ids match regardless of
- * content.
+ * Verifies head (`seq = 1`) and tail (`seq = prev.entryCount`) entry hashes at
+ * their recorded byte offsets so an append-only tail sync never trusts a
+ * rewritten or truncated file.
  */
-function storedRawJson(
+function verifyTailSyncEligibility(
   stmts: MemoryStatements,
-  sessionId: string,
-  seq: number,
-): string | null {
-  const row = stmts.selectRawJsonAtSeq.get(sessionId, seq) as
-    | { raw_json: string }
+  filePath: string,
+  prev: ExistingSessionInfo,
+  fileSize: number,
+): EntryLocatorRow | null {
+  if (
+    prev.entryCount <= 0 ||
+    prev.syncedByteOffset <= 0 ||
+    fileSize <= prev.syncedByteOffset
+  ) {
+    return null;
+  }
+
+  const headLoc = stmts.selectEntryLocatorAtSeq.get(prev.sessionId, 1) as
+    | EntryLocatorRow
     | undefined;
-  return row?.raw_json ?? null;
+  if (!headLoc) return null;
+
+  const tailLoc =
+    prev.entryCount === 1
+      ? headLoc
+      : (stmts.selectEntryLocatorAtSeq.get(prev.sessionId, prev.entryCount) as
+          | EntryLocatorRow
+          | undefined);
+  if (!tailLoc) return null;
+
+  if (tailLoc.byte_offset + tailLoc.byte_length > prev.syncedByteOffset) {
+    return null;
+  }
+
+  const headRaw = readRawLineAtOffset(
+    filePath,
+    headLoc.byte_offset,
+    headLoc.byte_length,
+  );
+  if (headRaw === null) return null;
+  const headHash = hashRawLine(headRaw.trim());
+  if (
+    headHash !== headLoc.line_hash ||
+    (prev.firstEntryHash && headHash !== prev.firstEntryHash)
+  ) {
+    return null;
+  }
+
+  if (prev.entryCount > 1) {
+    const tailRaw = readRawLineAtOffset(
+      filePath,
+      tailLoc.byte_offset,
+      tailLoc.byte_length,
+    );
+    if (tailRaw === null) return null;
+    const tailHash = hashRawLine(tailRaw.trim());
+    if (
+      tailHash !== tailLoc.line_hash ||
+      (prev.lastEntryHash && tailHash !== prev.lastEntryHash)
+    ) {
+      return null;
+    }
+  }
+
+  return tailLoc;
 }
 
 /**
- * Flip `is_active_branch` on entries whose branch membership changed. A normal
- * append moves the active leaf, so this touches one entry; a /tree switch can
- * move a whole chain.
+ * Flip `is_active_branch` on entries whose branch membership changed.
+ * Updates `entries` and `fts_docs` (indexed on `(session_id, entry_id)`) without
+ * touching `memory_fts`. Milestone docs keep `is_active_branch = 1`.
  */
 function applyActiveFlags(
   db: DatabaseSync,
@@ -212,138 +373,188 @@ function applyActiveFlags(
 ): void {
   if (entryIds.length === 0) return;
 
+  const flag = active ? 1 : 0;
   for (const entryId of entryIds) {
-    stmts.updateEntryActive.run(active ? 1 : 0, sessionId, entryId);
+    stmts.updateEntryActive.run(flag, sessionId, entryId);
   }
 
-  // FTS columns are unindexed, so one statement per chunk costs a single scan
-  // instead of one scan per entry. Milestone documents share the entry_id of the
-  // entry they annotate but always stay active, as a full rebuild writes them, so
-  // only the per-entry scopes are touched.
   forEachChunk(entryIds, (chunk) => {
     db.prepare(
-      `UPDATE memory_fts SET is_active_branch = ?
+      `UPDATE fts_docs SET is_active_branch = ?
        WHERE session_id = ? AND scope IN ('dialogue', 'thinking', 'tool')
          AND entry_id IN (${chunk.map(() => "?").join(", ")})`,
-    ).run(active ? "1" : "0", sessionId, ...chunk);
+    ).run(flag, sessionId, ...chunk);
   });
 }
 
-function syncActiveFlags(
+function applySessionTailIntoDb(
   db: DatabaseSync,
   stmts: MemoryStatements,
-  parsed: ParsedSessionFile,
+  prev: ExistingSessionInfo,
+  tail: ParsedTailResult,
+  tailLoc: EntryLocatorRow,
+  mtimeMs: number,
+  fileSize: number,
+  syncedAt: string,
 ): void {
-  const storedActive = new Set(
-    (
-      stmts.selectActiveEntryIds.all(parsed.sessionId) as Array<{
+  const effectiveBranch = prev.gitBranch;
+  const ctx: SessionWriteContext = {
+    sessionId: prev.sessionId,
+    startedAt: prev.startedAt,
+    gitBranch: effectiveBranch,
+  };
+
+  let newBranchCount = prev.branchCount;
+
+  if (tail.entries.length > 0) {
+    // Fast path: every new entry chains linearly off the previous active leaf.
+    let isLinear = tailLoc.is_active_branch === 1;
+    if (isLinear) {
+      let expectedParent = tailLoc.entry_id;
+      for (const entry of tail.entries) {
+        if (entry.parentId !== expectedParent) {
+          isLinear = false;
+          break;
+        }
+        expectedParent = entry.entryId;
+      }
+    }
+
+    if (isLinear) {
+      for (const entry of tail.entries) {
+        entry.isActiveBranch = true;
+        writeEntry(stmts, ctx, entry);
+      }
+    } else {
+      const existingGraph = stmts.selectSessionEntryGraph.all(
+        prev.sessionId,
+      ) as Array<{
         entry_id: string;
-      }>
-    ).map((row) => row.entry_id),
-  );
-  const parsedActive = new Set(
-    parsed.entries.filter((e) => e.isActiveBranch).map((e) => e.entryId),
-  );
+        parent_id: string | null;
+        entry_type: string;
+        is_active_branch: number;
+      }>;
 
-  applyActiveFlags(
-    db,
-    stmts,
-    parsed.sessionId,
-    Array.from(storedActive).filter((id) => !parsedActive.has(id)),
-    false,
-  );
-  applyActiveFlags(
-    db,
-    stmts,
-    parsed.sessionId,
-    Array.from(parsedActive).filter((id) => !storedActive.has(id)),
-    true,
-  );
-}
+      const allNodes = [
+        ...existingGraph.map((row) => ({
+          entryId: row.entry_id,
+          parentId: row.parent_id,
+          entryType: row.entry_type,
+        })),
+        ...tail.entries.map((entry) => ({
+          entryId: entry.entryId,
+          parentId: entry.parentId,
+          entryType: entry.entryType,
+        })),
+      ];
 
-function writeSessionMilestones(
-  stmts: MemoryStatements,
-  parsed: ParsedSessionFile,
-  effectiveBranch: string | null,
-): void {
-  for (const ms of parsed.milestones) {
-    const msBranch = ms.gitBranch ?? effectiveBranch;
-    stmts.upsertMilestone.run(
-      ms.milestoneId,
-      ms.kind,
-      ms.timestamp,
-      ms.sessionId,
-      ms.entryId,
-      msBranch,
-      ms.commitSha,
-      ms.title,
-      ms.summary,
-      JSON.stringify(ms.files),
-    );
+      const { activeBranchIds, branchCount } =
+        computeActiveBranchState(allNodes);
+      newBranchCount = branchCount;
 
-    stmts.insertFts.run(
-      `milestone:${ms.milestoneId}`,
-      ms.kind === "compaction" || ms.kind === "branch_summary"
-        ? "summary"
-        : "note",
-      parsed.sessionId,
-      ms.entryId ?? "",
-      ms.timestamp,
-      "1",
-      ms.title,
-      ms.summary,
-    );
-  }
-}
+      for (const entry of tail.entries) {
+        entry.isActiveBranch = activeBranchIds.has(entry.entryId);
+        writeEntry(stmts, ctx, entry);
+      }
 
-function syncMilestones(
-  db: DatabaseSync,
-  stmts: MemoryStatements,
-  parsed: ParsedSessionFile,
-  effectiveBranch: string | null,
-): void {
-  // A relabel keeps the milestone id and changes only its text, so compare the
-  // content as well as the ids.
-  const signature = (id: string, entryId: string | null, title: string, summary: string) =>
-    JSON.stringify([id, entryId, title, summary]);
-  const stored = stmts.selectSessionMilestones.all(parsed.sessionId) as Array<{
-    milestone_id: string;
-    entry_id: string | null;
-    title: string;
-    summary: string;
-  }>;
-  const storedSignatures = new Set(
-    stored.map((row) => signature(row.milestone_id, row.entry_id, row.title, row.summary)),
-  );
+      const toDeactivate: string[] = [];
+      const toActivate: string[] = [];
+      for (const row of existingGraph) {
+        const shouldBeActive = activeBranchIds.has(row.entry_id);
+        if (row.is_active_branch === 1 && !shouldBeActive) {
+          toDeactivate.push(row.entry_id);
+        } else if (row.is_active_branch === 0 && shouldBeActive) {
+          toActivate.push(row.entry_id);
+        }
+      }
+      applyActiveFlags(db, stmts, prev.sessionId, toDeactivate, false);
+      applyActiveFlags(db, stmts, prev.sessionId, toActivate, true);
+    }
 
-  const unchanged =
-    stored.length === parsed.milestones.length &&
-    parsed.milestones.every((ms) =>
-      storedSignatures.has(signature(ms.milestoneId, ms.entryId, ms.title, ms.summary)),
-    );
-  if (unchanged) return;
+    const seqByEntryId = new Map<string, number>();
+    for (const entry of tail.entries) {
+      seqByEntryId.set(entry.entryId, entry.seq);
+    }
 
-  if (stored.length > 0) {
-    stmts.deleteMilestones.run(parsed.sessionId);
-    const docIds = stored.map((row) => `milestone:${row.milestone_id}`);
-    forEachChunk(docIds, (chunk) => {
-      db.prepare(
-        `DELETE FROM memory_fts WHERE doc_id IN (${chunk.map(() => "?").join(", ")})`,
-      ).run(...chunk);
-    });
+    // If a flushed custom note arrives for a session that had a temporary `pin:`
+    // fallback row, remove obsolete `pin:` rows so notes never duplicate.
+    if (tail.milestones.some((ms) => isNoteKind(ms.kind))) {
+      const pins = stmts.selectPinMilestonesBySession.all(
+        prev.sessionId,
+      ) as Array<{ milestone_id: string }>;
+      for (const pin of pins) {
+        stmts.deleteMilestoneById.run(pin.milestone_id);
+        deleteFtsByDocId(stmts, `milestone:${pin.milestone_id}`);
+      }
+    }
+
+    for (const ms of tail.milestones) {
+      writeMilestone(stmts, ms, prev.sessionId, effectiveBranch, seqByEntryId);
+    }
+
+    for (const [targetId, info] of tail.labelUpdates.entries()) {
+      const milestoneId = `label:${prev.sessionId}:${targetId}`;
+      const docId = `milestone:${milestoneId}`;
+      if (info.label === null) {
+        stmts.deleteMilestoneById.run(milestoneId);
+        deleteFtsByDocId(stmts, docId);
+      } else {
+        writeMilestone(
+          stmts,
+          {
+            milestoneId,
+            kind: "label",
+            timestamp: info.timestamp,
+            sessionId: prev.sessionId,
+            entryId: targetId,
+            gitBranch: effectiveBranch,
+            commitSha: null,
+            title: `[label] ${firstLine(info.label, 100)}`,
+            summary: info.label,
+            files: [],
+          },
+          prev.sessionId,
+          effectiveBranch,
+          seqByEntryId,
+        );
+      }
+    }
   }
 
-  writeSessionMilestones(stmts, parsed, effectiveBranch);
+  let touchedFilesJson = prev.touchedFilesJson;
+  if (tail.newTouchedFiles.length > 0) {
+    const merged = Array.from(
+      new Set([
+        ...parseJsonStringArray(prev.touchedFilesJson),
+        ...tail.newTouchedFiles,
+      ]),
+    ).slice(0, 200);
+    touchedFilesJson = JSON.stringify(merged);
+  }
+
+  const nextEndedAt =
+    tail.newEndedAt && (!prev.endedAt || tail.newEndedAt > prev.endedAt)
+      ? tail.newEndedAt
+      : prev.endedAt;
+
+  stmts.updateSessionTail.run(
+    tail.sessionName ?? prev.sessionName,
+    nextEndedAt,
+    prev.entryCount + tail.entries.length,
+    prev.turnCount + tail.newTurnCount,
+    newBranchCount,
+    prev.firstUserMsg ?? tail.firstUserMsg,
+    touchedFilesJson,
+    mtimeMs,
+    fileSize,
+    tail.newSyncedByteOffset,
+    tail.newLastEntryHash ?? prev.lastEntryHash,
+    syncedAt,
+    prev.sessionId,
+  );
 }
 
-/**
- * Index one session. Session JSONL files are append-only, so when the stored rows
- * are a prefix of the freshly parsed entries only the new tail is written. A full
- * rewrite of a 2.85MB session measured ~220ms because it deletes and re-inserts
- * every row; appending costs roughly the parse plus a few inserts.
- */
-function indexSessionIntoDb(
-  db: DatabaseSync,
+function indexFullSessionIntoDb(
   stmts: MemoryStatements,
   parsed: ParsedSessionFile,
   existing: ExistingSessionInfo | undefined,
@@ -359,52 +570,33 @@ function indexSessionIntoDb(
   const ctx: SessionWriteContext = {
     sessionId: parsed.sessionId,
     startedAt: parsed.startedAt,
+    gitBranch: effectiveBranch,
   };
 
-  if (alreadyCleared) {
-    writeSessionRow(stmts, parsed, effectiveBranch, mtimeMs, fileSize, syncedAt);
-    for (const entry of parsed.entries) {
-      writeEntry(stmts, ctx, entry);
+  if (!alreadyCleared) {
+    if (existing && existing.sessionId !== parsed.sessionId) {
+      deleteSessionData(stmts, existing.sessionId);
     }
-    writeSessionMilestones(stmts, parsed, effectiveBranch);
-    return;
-  }
-
-  if (existing && existing.sessionId !== parsed.sessionId) {
-    deleteSessionData(stmts, existing.sessionId);
-  }
-
-  const storedCount =
-    existing?.sessionId === parsed.sessionId ? existing.entryCount : 0;
-  const appendable =
-    storedCount > 0 &&
-    parsed.entryCount >= storedCount &&
-    storedRawJson(stmts, parsed.sessionId, storedCount) ===
-      parsed.entries[storedCount - 1]?.rawJson;
-
-  if (!appendable) {
     deleteSessionData(stmts, parsed.sessionId);
-    writeSessionRow(stmts, parsed, effectiveBranch, mtimeMs, fileSize, syncedAt);
-    for (const entry of parsed.entries) {
-      writeEntry(stmts, ctx, entry);
-    }
-  } else {
-    // The parser skips a half-written trailing line, so stored entries are
-    // complete and never need rewriting; only the new tail is written.
-    writeSessionRow(stmts, parsed, effectiveBranch, mtimeMs, fileSize, syncedAt);
-    for (let i = storedCount; i < parsed.entries.length; i++) {
-      writeEntry(stmts, ctx, parsed.entries[i]!);
-    }
-    syncActiveFlags(db, stmts, parsed);
   }
 
-  syncMilestones(db, stmts, parsed, effectiveBranch);
+  writeSessionRow(stmts, parsed, effectiveBranch, mtimeMs, fileSize, syncedAt);
+
+  const seqByEntryId = new Map<string, number>();
+  for (const entry of parsed.entries) {
+    seqByEntryId.set(entry.entryId, entry.seq);
+    writeEntry(stmts, ctx, entry);
+  }
+
+  for (const ms of parsed.milestones) {
+    writeMilestone(stmts, ms, parsed.sessionId, effectiveBranch, seqByEntryId);
+  }
 }
 
 function deleteSessionData(stmts: MemoryStatements, sessionId: string): void {
   stmts.deleteEntries.run(sessionId);
   stmts.deleteMilestones.run(sessionId);
-  stmts.deleteFts.run(sessionId);
+  deleteFtsBySession(stmts, sessionId);
   stmts.deleteSession.run(sessionId);
 }
 
@@ -419,7 +611,7 @@ function indexGitCommitsIntoDb(
     // changes to old rows and drops commits that were force-pushed away.
     db.exec("DELETE FROM git_commits;");
     db.exec("DELETE FROM milestones WHERE kind = 'git_commit';");
-    db.exec("DELETE FROM memory_fts WHERE scope = 'git';");
+    deleteFtsByWhere(db, "scope = 'git'");
   }
 
   const existingRefs = new Map<string, string>();
@@ -437,8 +629,10 @@ function indexGitCommitsIntoDb(
     const prevRefs = existingRefs.get(commit.sha);
     if (prevRefs !== undefined) {
       if (prevRefs !== commit.refs) {
+        const branchVal = commit.refs || null;
         stmts.updateGitCommitRefs.run(commit.refs, commit.sha);
-        stmts.updateGitMilestoneBranch.run(commit.refs || null, `git:${commit.sha}`);
+        stmts.updateGitMilestoneBranch.run(branchVal, `git:${commit.sha}`);
+        stmts.updateGitFtsBranch.run(branchVal, `git:${commit.sha}`);
       }
       continue;
     }
@@ -459,39 +653,66 @@ function indexGitCommitsIntoDb(
     const summary = [
       commit.subject,
       commit.body,
-      commit.files.length > 0 ? `Files: ${commit.files.slice(0, 30).join(", ")}` : "",
+      commit.files.length > 0
+        ? `Files: ${commit.files.slice(0, 30).join(", ")}`
+        : "",
     ]
       .filter(Boolean)
       .join("\n");
 
     const milestoneId = `git:${commit.sha}`;
+    const title = `[${commit.shortSha}] ${commit.subject}`;
+    const gitBranch = commit.refs || null;
+
     stmts.upsertMilestone.run(
       milestoneId,
       "git_commit",
       commit.timestamp,
       null,
       null,
-      commit.refs || null,
+      gitBranch,
       commit.sha,
-      `[${commit.shortSha}] ${commit.subject}`,
+      title,
       summary,
       filesJson,
     );
 
-    stmts.insertFts.run(
-      milestoneId,
-      "git",
-      "",
-      commit.shortSha,
-      commit.timestamp,
-      "1",
-      `[${commit.shortSha}] ${commit.subject}`,
-      summary,
-    );
+    upsertFtsDoc(stmts, {
+      docId: milestoneId,
+      scope: "git",
+      sessionId: "",
+      entryId: commit.shortSha,
+      seq: null,
+      role: "git_commit",
+      gitBranch,
+      timestamp: commit.timestamp,
+      isActiveBranch: true,
+      filesJson,
+      title,
+      body: summary,
+    });
   }
 
   return addedOrUpdated;
 }
+
+type PendingSessionWrite =
+  | {
+      kind: "full";
+      parsed: ParsedSessionFile;
+      existing: ExistingSessionInfo | undefined;
+      branchGuess: string | null;
+      mtimeMs: number;
+      fileSize: number;
+    }
+  | {
+      kind: "tail";
+      prev: ExistingSessionInfo;
+      tail: ParsedTailResult;
+      tailLoc: EntryLocatorRow;
+      mtimeMs: number;
+      fileSize: number;
+    };
 
 function syncProjectMemoryOnDb(
   db: DatabaseSync,
@@ -500,6 +721,7 @@ function syncProjectMemoryOnDb(
   start: number,
 ): SyncStats {
   const nowIso = new Date().toISOString();
+  const force = options.force === true;
   const stmts = prepareMemoryStatements(db);
 
   // 1. Register discovered worktrees + any explicit session dirs (skip write tx if unchanged)
@@ -567,10 +789,12 @@ function syncProjectMemoryOnDb(
   const legacyDbs = findLegacyDatabases(location);
   const legacyImport = importLegacyDatabases(db, location, legacyDbs);
 
-  ingestNoteLogs(db, stmts, [
-    notesLogPath(location.dbPath),
-    ...legacyDbs.map(notesLogPath),
-  ]);
+  ingestNoteLogs(
+    db,
+    stmts,
+    [notesLogPath(location.dbPath), ...legacyDbs.map(notesLogPath)],
+    force,
+  );
 
   // 3. Scan all registered worktrees (including deleted worktrees whose Pi JSONL logs remain!)
   const watchedWorktrees = db
@@ -584,33 +808,56 @@ function syncProjectMemoryOnDb(
   const existingSessions = new Map<string, ExistingSessionInfo>();
   for (const row of db
     .prepare(
-      "SELECT session_id, file_path, git_branch, entry_count, file_mtime_ms, file_size FROM sessions",
+      `SELECT session_id, file_path, git_branch, session_name, started_at, ended_at,
+              entry_count, turn_count, branch_count, first_user_msg, touched_files_json,
+              file_mtime_ms, file_size, synced_byte_offset, first_entry_hash, last_entry_hash
+       FROM sessions`,
     )
     .all() as Array<{
     session_id: string;
     file_path: string;
     git_branch: string | null;
+    session_name: string | null;
+    started_at: string | null;
+    ended_at: string | null;
     entry_count: number;
+    turn_count: number;
+    branch_count: number;
+    first_user_msg: string | null;
+    touched_files_json: string;
     file_mtime_ms: number;
     file_size: number;
+    synced_byte_offset: number;
+    first_entry_hash: string;
+    last_entry_hash: string;
   }>) {
     existingSessions.set(row.file_path, {
       sessionId: row.session_id,
       gitBranch: row.git_branch,
+      sessionName: row.session_name,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
       entryCount: row.entry_count,
+      turnCount: row.turn_count,
+      branchCount: row.branch_count,
+      firstUserMsg: row.first_user_msg,
+      touchedFilesJson: row.touched_files_json,
       mtimeMs: row.file_mtime_ms,
       fileSize: row.file_size,
+      syncedByteOffset: row.synced_byte_offset,
+      firstEntryHash: row.first_entry_hash,
+      lastEntryHash: row.last_entry_hash,
     });
   }
 
-  const force = options.force === true;
   if (force) {
     runInTransaction(db, () => {
       db.exec("DELETE FROM entries;");
       db.exec("DELETE FROM sessions;");
       db.exec("DELETE FROM milestones WHERE session_id IS NOT NULL;");
-      db.exec(
-        "DELETE FROM memory_fts WHERE scope IN ('dialogue', 'thinking', 'tool', 'summary') OR (scope = 'note' AND session_id != '');",
+      deleteFtsByWhere(
+        db,
+        "scope IN ('dialogue', 'thinking', 'tool', 'summary') OR (scope = 'note' AND session_id != '')",
       );
     });
   }
@@ -620,30 +867,34 @@ function syncProjectMemoryOnDb(
   let sessionsSkipped = 0;
   let sessionsRemoved = 0;
 
-  interface PendingSessionWrite {
-    parsed: ParsedSessionFile;
-    existing: ExistingSessionInfo | undefined;
-    branchGuess: string | null;
-    mtimeMs: number;
-    fileSize: number;
-  }
-
   const pendingWrites: PendingSessionWrite[] = [];
   const flushWrites = (): void => {
     if (pendingWrites.length === 0) return;
     runInTransaction(db, () => {
       for (const item of pendingWrites) {
-        indexSessionIntoDb(
-          db,
-          stmts,
-          item.parsed,
-          item.existing,
-          item.branchGuess,
-          item.mtimeMs,
-          item.fileSize,
-          nowIso,
-          force,
-        );
+        if (item.kind === "tail") {
+          applySessionTailIntoDb(
+            db,
+            stmts,
+            item.prev,
+            item.tail,
+            item.tailLoc,
+            item.mtimeMs,
+            item.fileSize,
+            nowIso,
+          );
+        } else {
+          indexFullSessionIntoDb(
+            stmts,
+            item.parsed,
+            item.existing,
+            item.branchGuess,
+            item.mtimeMs,
+            item.fileSize,
+            nowIso,
+            force,
+          );
+        }
       }
     });
     pendingWrites.length = 0;
@@ -678,15 +929,42 @@ function syncProjectMemoryOnDb(
         resolve(wt.cwd) === location.cwd
           ? location.gitBranch
           : wt.last_branch;
-      const parsed = parseSessionJsonlFile(filePath, wt.cwd, branchGuess);
 
-      pendingWrites.push({
-        parsed,
-        existing: prev,
-        branchGuess,
-        mtimeMs: st.mtimeMs,
-        fileSize: st.size,
-      });
+      const tailLoc =
+        !force && prev
+          ? verifyTailSyncEligibility(stmts, filePath, prev, st.size)
+          : null;
+
+      if (tailLoc && prev) {
+        const tail = parseSessionTail({
+          filePath,
+          startByteOffset: prev.syncedByteOffset,
+          startSeq: prev.entryCount + 1,
+          prevLegacyId: tailLoc.entry_id,
+          sessionId: prev.sessionId,
+          cwd: wt.cwd,
+          gitBranch: prev.gitBranch ?? branchGuess,
+        });
+        pendingWrites.push({
+          kind: "tail",
+          prev,
+          tail,
+          tailLoc,
+          mtimeMs: st.mtimeMs,
+          fileSize: st.size,
+        });
+      } else {
+        const parsed = parseSessionJsonlFile(filePath, wt.cwd, branchGuess);
+        pendingWrites.push({
+          kind: "full",
+          parsed,
+          existing: prev,
+          branchGuess,
+          mtimeMs: st.mtimeMs,
+          fileSize: st.size,
+        });
+      }
+
       sessionsSynced++;
       if (pendingWrites.length >= SESSION_BATCH_SIZE) {
         flushWrites();

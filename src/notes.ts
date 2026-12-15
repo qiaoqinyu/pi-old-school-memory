@@ -1,8 +1,14 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { runInTransaction, type MemoryStatements } from "./db.ts";
+import {
+  getMeta,
+  runInTransaction,
+  setMeta,
+  upsertFtsDoc,
+  type MemoryStatements,
+} from "./db.ts";
 import { firstLine } from "./session-parser.ts";
 import { isNoteKind, type NoteKind } from "./types.ts";
 
@@ -69,9 +75,13 @@ function parseNoteLine(line: string): NoteRecord | null {
     type: "note",
     id: value.id,
     timestamp: value.timestamp,
-    kind: typeof value.kind === "string" && isNoteKind(value.kind) ? value.kind : "note",
+    kind:
+      typeof value.kind === "string" && isNoteKind(value.kind)
+        ? value.kind
+        : "note",
     text: value.text.trim(),
-    agent: typeof value.agent === "string" && value.agent ? value.agent : "agent",
+    agent:
+      typeof value.agent === "string" && value.agent ? value.agent : "agent",
     gitBranch: typeof value.gitBranch === "string" ? value.gitBranch : null,
     cwd: typeof value.cwd === "string" ? value.cwd : "",
     files: Array.isArray(value.files)
@@ -84,30 +94,50 @@ export const NOTE_MILESTONE_PREFIX = "agent-note:";
 
 /**
  * Index every note from the given logs that the database does not hold yet.
- * Notes are immutable, so a note that is already indexed never needs rewriting.
+ * Skips reading unchanged `.notes.jsonl` files via stat (`mtimeMs:size`) stored
+ * in `meta` under `notes_log_sig:<path>` unless `force` is true.
  */
 export function ingestNoteLogs(
   db: DatabaseSync,
   stmts: MemoryStatements,
   logPaths: string[],
+  force = false,
 ): number {
   const parsedNotes: NoteRecord[] = [];
+  const sigsToSave: Array<{ key: string; value: string }> = [];
+
   for (const path of logPaths) {
-    if (!existsSync(path)) continue;
+    let st;
+    try {
+      st = statSync(path);
+    } catch {
+      continue;
+    }
+
+    const sigKey = `notes_log_sig:${path}`;
+    const sigVal = `${st.mtimeMs}:${st.size}`;
+    if (!force && getMeta(db, sigKey) === sigVal) {
+      continue;
+    }
+
+    sigsToSave.push({ key: sigKey, value: sigVal });
     for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
       if (!line.trim()) continue;
       const note = parseNoteLine(line);
       if (note) parsedNotes.push(note);
     }
   }
-  if (parsedNotes.length === 0) return 0;
+
+  if (sigsToSave.length === 0) return 0;
 
   const existing = new Set(
-    (
-      db
-        .prepare("SELECT milestone_id FROM milestones WHERE milestone_id LIKE ?")
-        .all(`${NOTE_MILESTONE_PREFIX}%`) as Array<{ milestone_id: string }>
-    ).map((row) => row.milestone_id),
+    parsedNotes.length > 0
+      ? (
+          db
+            .prepare("SELECT milestone_id FROM milestones WHERE milestone_id LIKE ?")
+            .all(`${NOTE_MILESTONE_PREFIX}%`) as Array<{ milestone_id: string }>
+        ).map((row) => row.milestone_id)
+      : [],
   );
 
   const pending: Array<{ milestoneId: string; note: NoteRecord }> = [];
@@ -117,11 +147,11 @@ export function ingestNoteLogs(
     existing.add(milestoneId);
     pending.push({ milestoneId, note });
   }
-  if (pending.length === 0) return 0;
 
   runInTransaction(db, () => {
     for (const { milestoneId, note } of pending) {
       const title = `[${note.kind}] (${note.agent}) ${firstLine(note.text, 100)}`;
+      const filesJson = JSON.stringify(note.files);
       stmts.upsertMilestone.run(
         milestoneId,
         note.kind,
@@ -132,18 +162,25 @@ export function ingestNoteLogs(
         null,
         title,
         note.text,
-        JSON.stringify(note.files),
+        filesJson,
       );
-      stmts.insertFts.run(
-        `milestone:${milestoneId}`,
-        "note",
-        "",
-        "",
-        note.timestamp,
-        "1",
+      upsertFtsDoc(stmts, {
+        docId: `milestone:${milestoneId}`,
+        scope: "note",
+        sessionId: "",
+        entryId: "",
+        seq: null,
+        role: note.kind,
+        gitBranch: note.gitBranch,
+        timestamp: note.timestamp,
+        isActiveBranch: true,
+        filesJson,
         title,
-        note.text,
-      );
+        body: note.text,
+      });
+    }
+    for (const sig of sigsToSave) {
+      setMeta(db, sig.key, sig.value);
     }
   });
 

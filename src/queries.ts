@@ -1,6 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
-import { openReadOnlyMemoryDb, runInTransaction } from "./db.ts";
-import { extractTextFromContent, firstLine } from "./session-parser.ts";
+import {
+  openReadOnlyMemoryDb,
+  prepareMemoryStatements,
+  runInTransaction,
+  upsertFtsDoc,
+} from "./db.ts";
+import { buildFtsQueryPlans, scopeWeight } from "./fts.ts";
+import {
+  extractTextFromContent,
+  firstLine,
+  readRawLineAtOffset,
+} from "./session-parser.ts";
 import type { MilestoneKind, NoteKind, ProjectLocation, SearchScope } from "./types.ts";
 
 function parseStringArray(json: string): string[] {
@@ -108,10 +118,14 @@ export function listSessions(
 }
 
 export interface SearchOptions {
-  query: string;
+  query?: string;
+  queries?: string[];
   scope?: SearchScope;
   includeAbandonedBranches?: boolean;
+  includeThinking?: boolean;
   sessionId?: string;
+  branch?: string;
+  file?: string;
   since?: string;
   until?: string;
   limit?: number;
@@ -122,14 +136,14 @@ export interface SearchHit {
   scope: string;
   sessionId: string;
   entryId: string;
+  seq: number | null;
+  role: string | null;
+  gitBranch: string | null;
   timestamp: string;
   isActiveBranch: boolean;
   title: string;
   snippet: string;
-}
-
-function escapeFtsTerm(term: string): string {
-  return `"${term.replace(/"/g, '""')}"`;
+  score: number;
 }
 
 function makeSnippet(text: string, terms: string[], maxLen = 260): string {
@@ -139,6 +153,7 @@ function makeSnippet(text: string, terms: string[], maxLen = 260): string {
   const lower = cleaned.toLowerCase();
   let bestPos = -1;
   for (const term of terms) {
+    if (!term) continue;
     const idx = lower.indexOf(term.toLowerCase());
     if (idx >= 0 && (bestPos === -1 || idx < bestPos)) {
       bestPos = idx;
@@ -197,115 +212,227 @@ export function resolveSessionId(db: DatabaseSync, idOrPrefix: string): string {
   return idOrPrefix;
 }
 
+interface RawDocRow {
+  doc_id: string;
+  scope: string;
+  session_id: string;
+  entry_id: string;
+  seq: number | null;
+  role: string | null;
+  git_branch: string | null;
+  timestamp: string;
+  is_active_branch: number;
+  title: string;
+  body: string;
+  raw_bm25?: number;
+}
+
+interface ScoredDoc {
+  row: RawDocRow;
+  score: number;
+}
+
+const RRF_K = 60;
+
 export function searchMemory(
   db: DatabaseSync,
   options: SearchOptions,
 ): SearchHit[] {
-  const rawQuery = options.query.trim();
-  if (!rawQuery) return [];
-
-  const tokens = Array.from(
-    new Set(
-      rawQuery
-        .split(/\s+/)
-        .map((t) => t.trim())
-        .filter((t) => t.length > 0),
-    ),
-  );
-  if (tokens.length === 0) return [];
-
-  const trigramTerms = tokens.filter((t) => [...t].length >= 3);
-  const shortTerms = tokens.filter((t) => [...t].length < 3);
+  const rawQueries: string[] = [];
+  if (typeof options.query === "string" && options.query.trim()) {
+    rawQueries.push(options.query.trim());
+  }
+  if (Array.isArray(options.queries)) {
+    for (const q of options.queries) {
+      if (typeof q === "string" && q.trim()) {
+        rawQueries.push(q.trim());
+      }
+    }
+  }
+  const normalizedQueries = Array.from(new Set(rawQueries));
+  if (normalizedQueries.length === 0) return [];
 
   const scope = options.scope ?? "all";
   const includeAbandoned = options.includeAbandonedBranches !== false;
+  const includeThinking = options.includeThinking === true;
   const limit = Math.min(Math.max(options.limit ?? 15, 1), 50);
+  const candidateLimit = Math.min(Math.max(limit * 4, 40), 200);
 
   const clauses: string[] = [];
   const filterParams: Array<string | number> = [];
 
   if (scope !== "all") {
-    clauses.push("scope = ?");
+    clauses.push("d.scope = ?");
     filterParams.push(scope);
+  } else if (!includeThinking) {
+    clauses.push("d.scope != 'thinking'");
   }
   if (!includeAbandoned) {
-    clauses.push("is_active_branch = '1'");
+    clauses.push("d.is_active_branch = 1");
   }
   if (options.sessionId) {
-    clauses.push("session_id = ?");
+    clauses.push("d.session_id = ?");
     filterParams.push(resolveSessionId(db, options.sessionId));
   }
+  if (options.branch) {
+    clauses.push("d.git_branch LIKE ?");
+    filterParams.push(`%${options.branch}%`);
+  }
+  if (options.file) {
+    clauses.push("d.files_json LIKE ?");
+    filterParams.push(`%${options.file}%`);
+  }
   if (options.since) {
-    clauses.push("timestamp >= ?");
+    clauses.push("d.timestamp >= ?");
     filterParams.push(options.since);
   }
   if (options.until) {
-    clauses.push("timestamp <= ?");
+    clauses.push("d.timestamp <= ?");
     filterParams.push(upperBound(options.until));
   }
 
-  type RawFtsRow = {
-    doc_id: string;
-    scope: string;
-    session_id: string;
-    entry_id: string;
-    timestamp: string;
-    is_active_branch: string;
-    title: string;
-    body: string;
-  };
+  const filterSql = clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "";
+  const ftsStmt = db.prepare(
+    `SELECT d.doc_id, d.scope, d.session_id, d.entry_id, d.seq, d.role,
+            d.git_branch, d.timestamp, d.is_active_branch, d.title, d.body,
+            bm25(memory_fts, 2.0, 1.0) AS raw_bm25
+     FROM memory_fts
+     JOIN fts_docs d ON d.id = memory_fts.rowid
+     WHERE memory_fts MATCH ? ${filterSql}
+     ORDER BY raw_bm25 ASC, d.timestamp DESC
+     LIMIT ?`,
+  );
 
-  const selectRows = (
-    where: string[],
-    params: Array<string | number>,
-    orderBy: string,
-  ): RawFtsRow[] =>
-    db
+  const containsClause = "instr(lower(d.title || ' ' || d.body), lower(?)) > 0";
+
+  const runContains = (
+    terms: string[],
+    mode: "AND" | "OR",
+  ): RawDocRow[] => {
+    const where = [
+      ...clauses,
+      `(${terms.map(() => containsClause).join(` ${mode} `)})`,
+    ];
+    return db
       .prepare(
-        `SELECT doc_id, scope, session_id, entry_id, timestamp, is_active_branch, title, body
-         FROM memory_fts
+        `SELECT d.doc_id, d.scope, d.session_id, d.entry_id, d.seq, d.role,
+                d.git_branch, d.timestamp, d.is_active_branch, d.title, d.body
+         FROM fts_docs d
          WHERE ${where.join(" AND ")}
-         ORDER BY ${orderBy}
+         ORDER BY d.timestamp DESC
          LIMIT ?`,
       )
-      .all(...params, limit) as RawFtsRow[];
+      .all(...filterParams, ...terms, candidateLimit) as RawDocRow[];
+  };
 
-  const containsClause = "instr(lower(title || ' ' || body), lower(?)) > 0";
+  const runSingleQuery = (rawQuery: string): {
+    hits: ScoredDoc[];
+    highlightTerms: string[];
+  } => {
+    const plan = buildFtsQueryPlans(rawQuery);
+    let rows: RawDocRow[] = [];
 
-  // bm25 takes one weight per column; memory_fts has eight, so the two content
-  // columns (title, body) sit at the end. Shorter weight lists land on doc_id and
-  // scope and leave the ranking untouched.
-  const matchOrder = "bm25(memory_fts, 0, 0, 0, 0, 0, 0, 2.0, 1.0), timestamp DESC";
-
-  const runMatch = (joiner: " " | " OR "): RawFtsRow[] =>
-    selectRows(
-      ["memory_fts MATCH ?", ...clauses, ...shortTerms.map(() => containsClause)],
-      [
-        trigramTerms.map(escapeFtsTerm).join(joiner),
+    if (plan.strictMatch) {
+      rows = ftsStmt.all(
+        plan.strictMatch,
         ...filterParams,
-        ...shortTerms,
-      ],
-      matchOrder,
-    );
-
-  const runContains = (mode: "AND" | "OR"): RawFtsRow[] =>
-    selectRows(
-      [...clauses, `(${tokens.map(() => containsClause).join(` ${mode} `)})`],
-      [...filterParams, ...tokens],
-      "timestamp DESC",
-    );
-
-  let rows: RawFtsRow[] = [];
-  if (trigramTerms.length > 0) {
-    rows = runMatch(" ");
-    if (rows.length === 0 && trigramTerms.length > 1) {
-      rows = runMatch(" OR ");
+        candidateLimit,
+      ) as RawDocRow[];
     }
+    if (rows.length === 0 && plan.relaxedMatch) {
+      rows = ftsStmt.all(
+        plan.relaxedMatch,
+        ...filterParams,
+        candidateLimit,
+      ) as RawDocRow[];
+    }
+
+    if (rows.length > 0) {
+      const scored = rows.map((row) => ({
+        row,
+        score: Math.max(1e-9, -(row.raw_bm25 ?? 0)) * scopeWeight(row.scope),
+      }));
+      scored.sort(
+        (a, b) =>
+          b.score - a.score || b.row.timestamp.localeCompare(a.row.timestamp),
+      );
+      return { hits: scored, highlightTerms: plan.fallbackTerms };
+    }
+
+    if (plan.fallbackTerms.length === 0) {
+      return { hits: [], highlightTerms: [] };
+    }
+
+    rows = runContains(plan.fallbackTerms, "AND");
+    if (rows.length === 0 && plan.fallbackTerms.length > 1) {
+      rows = runContains(plan.fallbackTerms, "OR");
+    }
+
+    const lowerTerms = plan.fallbackTerms.map((t) => t.toLowerCase());
+    const scored = rows.map((row) => {
+      const lowerTitle = row.title.toLowerCase();
+      const titleHit = lowerTerms.some((t) => lowerTitle.includes(t));
+      return {
+        row,
+        score: (titleHit ? 2.0 : 1.0) * scopeWeight(row.scope),
+      };
+    });
+    scored.sort(
+      (a, b) =>
+        b.score - a.score || b.row.timestamp.localeCompare(a.row.timestamp),
+    );
+    return { hits: scored, highlightTerms: plan.fallbackTerms };
+  };
+
+  const allHighlightTerms: string[] = [];
+  let ranked: ScoredDoc[];
+
+  if (normalizedQueries.length === 1) {
+    const single = runSingleQuery(normalizedQueries[0]!);
+    allHighlightTerms.push(...single.highlightTerms);
+    ranked = single.hits;
   } else {
-    rows = runContains("AND");
-    if (rows.length === 0 && tokens.length > 1) {
-      rows = runContains("OR");
+    const rrfByDocId = new Map<string, { row: RawDocRow; rrfSum: number }>();
+    for (const q of normalizedQueries) {
+      const result = runSingleQuery(q);
+      allHighlightTerms.push(...result.highlightTerms);
+      for (let i = 0; i < result.hits.length; i++) {
+        const hit = result.hits[i]!;
+        const contrib = 1 / (RRF_K + i + 1);
+        const existing = rrfByDocId.get(hit.row.doc_id);
+        if (existing) {
+          existing.rrfSum += contrib;
+        } else {
+          rrfByDocId.set(hit.row.doc_id, { row: hit.row, rrfSum: contrib });
+        }
+      }
     }
+    ranked = Array.from(rrfByDocId.values()).map(({ row, rrfSum }) => ({
+      row,
+      score: rrfSum * scopeWeight(row.scope),
+    }));
+    ranked.sort(
+      (a, b) =>
+        b.score - a.score || b.row.timestamp.localeCompare(a.row.timestamp),
+    );
+  }
+
+  // Deduplicate by (session_id, entry_id) across entry scopes when scope === 'all'
+  const selected: ScoredDoc[] = [];
+  const seenEntryKeys = new Set<string>();
+  for (const cand of ranked) {
+    if (
+      scope === "all" &&
+      ENTRY_SCOPES.has(cand.row.scope) &&
+      cand.row.session_id &&
+      cand.row.entry_id
+    ) {
+      const key = `${cand.row.session_id}\0${cand.row.entry_id}`;
+      if (seenEntryKeys.has(key)) continue;
+      seenEntryKeys.add(key);
+    }
+    selected.push(cand);
+    if (selected.length >= limit) break;
   }
 
   // Entry documents index only their own text; the session title is attached
@@ -313,7 +440,11 @@ export function searchMemory(
   // match the session topic, so topic searches returned bare tool calls.
   const sessionTitles = new Map<string, string>();
   const entrySessionIds = Array.from(
-    new Set(rows.filter((r) => ENTRY_SCOPES.has(r.scope)).map((r) => r.session_id)),
+    new Set(
+      selected
+        .filter((s) => ENTRY_SCOPES.has(s.row.scope) && s.row.session_id)
+        .map((s) => s.row.session_id),
+    ),
   );
   if (entrySessionIds.length > 0) {
     const titleRows = db
@@ -325,17 +456,25 @@ export function searchMemory(
     for (const row of titleRows) sessionTitles.set(row.session_id, row.title);
   }
 
-  return rows.map((r) => {
-    const sessionTitle = ENTRY_SCOPES.has(r.scope) ? sessionTitles.get(r.session_id) : undefined;
+  const dedupHighlightTerms = Array.from(new Set(allHighlightTerms));
+
+  return selected.map(({ row: r, score }) => {
+    const sessionTitle = ENTRY_SCOPES.has(r.scope)
+      ? sessionTitles.get(r.session_id)
+      : undefined;
     return {
       docId: r.doc_id,
       scope: r.scope,
       sessionId: r.session_id,
       entryId: r.entry_id,
+      seq: r.seq,
+      role: r.role,
+      gitBranch: r.git_branch,
       timestamp: r.timestamp,
-      isActiveBranch: r.is_active_branch !== "0",
+      isActiveBranch: r.is_active_branch !== 0,
       title: sessionTitle ? `${r.title} | ${sessionTitle}` : r.title,
-      snippet: makeSnippet(r.body || r.title, tokens),
+      snippet: makeSnippet(r.body || r.title, dedupHighlightTerms),
+      score,
     };
   });
 }
@@ -426,14 +565,19 @@ export function readSessionEntries(
     target_files: string;
     is_error: number;
     error_summary: string;
-    raw_json: string;
+    byte_offset: number;
     raw_len: number;
   };
 
   const includeRaw = options.includeRawToolOutput === true;
-  const rawJsonSelect = includeRaw
-    ? "e.raw_json, length(e.raw_json) AS raw_len"
-    : "'' AS raw_json, length(e.raw_json) AS raw_len";
+  const rawLocatorSelect = "e.byte_offset, e.byte_length AS raw_len";
+  const sessionFilePath = includeRaw
+    ? ((
+        db
+          .prepare("SELECT file_path FROM sessions WHERE session_id = ?")
+          .get(sessionId) as { file_path: string } | undefined
+      )?.file_path ?? null)
+    : null;
 
   let selected: RawEntryRow[] = [];
   let range: { fromSeq: number; toSeq: number } | null = null;
@@ -456,7 +600,7 @@ export function readSessionEntries(
          )
          SELECT e.seq, e.entry_id, e.parent_id, e.entry_type, e.role, e.timestamp,
                 e.is_active_branch, e.text_content, e.thinking_content, e.tool_name,
-                e.target_files, e.is_error, e.error_summary, ${rawJsonSelect}
+                e.target_files, e.is_error, e.error_summary, ${rawLocatorSelect}
          FROM chain c
          JOIN entries e ON e.session_id = ? AND e.entry_id = c.entry_id
          ORDER BY c.depth ASC`,
@@ -507,7 +651,7 @@ export function readSessionEntries(
       .prepare(
         `SELECT e.seq, e.entry_id, e.parent_id, e.entry_type, e.role, e.timestamp,
                 e.is_active_branch, e.text_content, e.thinking_content, e.tool_name,
-                e.target_files, e.is_error, e.error_summary, ${rawJsonSelect}
+                e.target_files, e.is_error, e.error_summary, ${rawLocatorSelect}
          FROM entries e
          WHERE e.session_id = ? AND e.seq >= ? AND e.seq <= ?
          ORDER BY e.seq ASC`,
@@ -523,7 +667,11 @@ export function readSessionEntries(
       let content = r.text_content;
       if (r.role === "toolResult") {
         if (includeRaw) {
-          const rawText = extractRawToolText(r.raw_json);
+          const rawLine =
+            sessionFilePath !== null
+              ? readRawLineAtOffset(sessionFilePath, r.byte_offset, r.raw_len)
+              : null;
+          const rawText = rawLine ? extractRawToolText(rawLine) : "";
           content = rawText
             ? clip(rawText, maxChars)
             : r.error_summary || "(empty tool output)";
@@ -665,8 +813,7 @@ export function runReadOnlySql(
     const stmt = roDb.prepare(cleaned);
     const rows: Array<Record<string, unknown>> = [];
     let truncated = false;
-    // Iterate rather than materialise: `SELECT * FROM entries` would otherwise
-    // pull tens of megabytes of raw_json into memory before the row limit applies.
+    // Iterate rather than materialise so broad SELECTs stop at max_rows.
     for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {
       if (rows.length === limit) {
         truncated = true;
@@ -709,12 +856,8 @@ export function insertPinNote(
   const filesJson = JSON.stringify(params.files ?? []);
 
   runInTransaction(db, () => {
-    db.prepare(
-      `INSERT OR REPLACE INTO milestones (
-        milestone_id, kind, timestamp, session_id, entry_id, git_branch,
-        commit_sha, title, summary, files_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
+    const stmts = prepareMemoryStatements(db);
+    stmts.upsertMilestone.run(
       milestoneId,
       params.kind,
       timestamp,
@@ -727,20 +870,20 @@ export function insertPinNote(
       filesJson,
     );
 
-    db.prepare(
-      `INSERT INTO memory_fts (
-        doc_id, scope, session_id, entry_id, timestamp, is_active_branch, title, body
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      `milestone:${milestoneId}`,
-      "note",
-      params.sessionId ?? "",
-      params.entryId ?? "",
+    upsertFtsDoc(stmts, {
+      docId: `milestone:${milestoneId}`,
+      scope: "note",
+      sessionId: params.sessionId ?? "",
+      entryId: params.entryId ?? "",
+      seq: null,
+      role: params.kind,
+      gitBranch: params.gitBranch,
       timestamp,
-      "1",
+      isActiveBranch: true,
+      filesJson,
       title,
-      params.text.trim(),
-    );
+      body: params.text.trim(),
+    });
   });
 
   return { milestoneId, timestamp };

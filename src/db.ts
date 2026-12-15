@@ -1,8 +1,10 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { tokenizeForFts } from "./fts.ts";
+import type { SearchScope } from "./types.ts";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -33,6 +35,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   touched_files_json TEXT NOT NULL DEFAULT '[]',
   file_mtime_ms REAL NOT NULL DEFAULT 0,
   file_size INTEGER NOT NULL DEFAULT 0,
+  synced_byte_offset INTEGER NOT NULL DEFAULT 0,
+  first_entry_hash TEXT NOT NULL DEFAULT '',
+  last_entry_hash TEXT NOT NULL DEFAULT '',
   synced_at TEXT NOT NULL
 );
 
@@ -56,7 +61,9 @@ CREATE TABLE IF NOT EXISTS entries (
   is_error INTEGER NOT NULL DEFAULT 0,
   error_summary TEXT NOT NULL DEFAULT '',
   model TEXT,
-  raw_json TEXT NOT NULL,
+  byte_offset INTEGER NOT NULL DEFAULT 0,
+  byte_length INTEGER NOT NULL DEFAULT 0,
+  line_hash TEXT NOT NULL DEFAULT '',
   UNIQUE(session_id, entry_id)
 );
 
@@ -95,16 +102,33 @@ CREATE TABLE IF NOT EXISTS git_commits (
 
 CREATE INDEX IF NOT EXISTS idx_git_commits_ts ON git_commits(timestamp);
 
+CREATE TABLE IF NOT EXISTS fts_docs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_id TEXT NOT NULL UNIQUE,
+  scope TEXT NOT NULL,
+  session_id TEXT NOT NULL DEFAULT '',
+  entry_id TEXT NOT NULL DEFAULT '',
+  seq INTEGER,
+  role TEXT,
+  git_branch TEXT,
+  timestamp TEXT NOT NULL DEFAULT '',
+  is_active_branch INTEGER NOT NULL DEFAULT 1,
+  files_json TEXT NOT NULL DEFAULT '[]',
+  title TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_fts_docs_session ON fts_docs(session_id);
+CREATE INDEX IF NOT EXISTS idx_fts_docs_scope_ts ON fts_docs(scope, timestamp);
+CREATE INDEX IF NOT EXISTS idx_fts_docs_session_entry ON fts_docs(session_id, entry_id);
+CREATE INDEX IF NOT EXISTS idx_fts_docs_branch ON fts_docs(git_branch);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-  doc_id UNINDEXED,
-  scope UNINDEXED,
-  session_id UNINDEXED,
-  entry_id UNINDEXED,
-  timestamp UNINDEXED,
-  is_active_branch UNINDEXED,
   title,
   body,
-  tokenize = 'trigram'
+  content = '',
+  contentless_delete = 1,
+  tokenize = 'porter unicode61'
 );
 `;
 
@@ -125,19 +149,27 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
   // DDL only runs on a database older than this code (~3ms saved per open). A
   // newer database is left alone rather than having its version lowered. Re-read
   // user_version inside BEGIN IMMEDIATE so two concurrent openers cannot both
-  // run the v1 -> v2 wipe.
+  // run the migration wipe.
   if (getUserVersion(db) < SCHEMA_VERSION) {
     runInTransaction(db, () => {
       const version = getUserVersion(db);
       if (version >= SCHEMA_VERSION) return;
+      if (version > 0 && version < 3) {
+        // v3 replaces entries.raw_json with byte offsets/hashes and splits FTS5
+        // into indexed fts_docs + contentless porter unicode61 memory_fts.
+        // Preserve worktrees and unrelated meta rows; next sync rebuilds the rest.
+        db.exec("DROP TABLE IF EXISTS memory_fts;");
+        db.exec("DROP TABLE IF EXISTS fts_docs;");
+        db.exec("DROP TABLE IF EXISTS entries;");
+        db.exec("DROP TABLE IF EXISTS sessions;");
+        db.exec("DROP TABLE IF EXISTS milestones;");
+        db.exec("DROP TABLE IF EXISTS git_commits;");
+      }
       db.exec(SCHEMA_SQL);
-      if (version === 1) {
-        // v2 stopped writing the session title into every entry's FTS title.
-        // Dropping the session rows makes the next sync re-index every session
-        // from its log; milestones, notes and commits are unaffected.
-        db.exec("DELETE FROM memory_fts WHERE scope IN ('dialogue', 'thinking', 'tool');");
-        db.exec("DELETE FROM entries;");
-        db.exec("DELETE FROM sessions;");
+      if (version > 0 && version < 3) {
+        db.exec(
+          "DELETE FROM meta WHERE key = 'git_refs_fingerprint' OR key LIKE 'notes_log_sig:%';",
+        );
       }
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     });
@@ -183,23 +215,47 @@ export function runInTransaction<T>(db: DatabaseSync, fn: () => T): T {
   }
 }
 
+export type IndexedFtsScope = Exclude<SearchScope, "all">;
+
+export interface FtsDocInput {
+  docId: string;
+  scope: IndexedFtsScope;
+  sessionId: string;
+  entryId: string;
+  seq: number | null;
+  role: string | null;
+  gitBranch: string | null;
+  timestamp: string;
+  isActiveBranch: boolean;
+  filesJson: string;
+  title: string;
+  body: string;
+}
+
 export interface MemoryStatements {
   deleteEntries: StatementSync;
   deleteMilestones: StatementSync;
-  deleteFts: StatementSync;
+  deleteMilestoneById: StatementSync;
+  deleteFtsIndexBySession: StatementSync;
+  deleteFtsDocsBySession: StatementSync;
+  deleteFtsIndexByDocId: StatementSync;
+  deleteFtsDocByDocId: StatementSync;
   deleteSession: StatementSync;
   upsertWorktree: StatementSync;
   upsertSession: StatementSync;
+  updateSessionTail: StatementSync;
   insertEntry: StatementSync;
-  insertFts: StatementSync;
+  insertFtsDoc: StatementSync;
+  insertFtsIndex: StatementSync;
   upsertMilestone: StatementSync;
   upsertGitCommit: StatementSync;
   updateGitCommitRefs: StatementSync;
   updateGitMilestoneBranch: StatementSync;
-  selectRawJsonAtSeq: StatementSync;
+  updateGitFtsBranch: StatementSync;
+  selectEntryLocatorAtSeq: StatementSync;
+  selectSessionEntryGraph: StatementSync;
   updateEntryActive: StatementSync;
-  selectActiveEntryIds: StatementSync;
-  selectSessionMilestones: StatementSync;
+  selectPinMilestonesBySession: StatementSync;
 }
 
 /** Statements are prepared once per sync instead of once per session file. */
@@ -207,7 +263,15 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
   return {
     deleteEntries: db.prepare("DELETE FROM entries WHERE session_id = ?"),
     deleteMilestones: db.prepare("DELETE FROM milestones WHERE session_id = ?"),
-    deleteFts: db.prepare("DELETE FROM memory_fts WHERE session_id = ?"),
+    deleteMilestoneById: db.prepare("DELETE FROM milestones WHERE milestone_id = ?"),
+    deleteFtsIndexBySession: db.prepare(
+      "DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM fts_docs WHERE session_id = ?)",
+    ),
+    deleteFtsDocsBySession: db.prepare("DELETE FROM fts_docs WHERE session_id = ?"),
+    deleteFtsIndexByDocId: db.prepare(
+      "DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM fts_docs WHERE doc_id = ?)",
+    ),
+    deleteFtsDocByDocId: db.prepare("DELETE FROM fts_docs WHERE doc_id = ?"),
     deleteSession: db.prepare("DELETE FROM sessions WHERE session_id = ?"),
     upsertWorktree: db.prepare(
       `INSERT INTO worktrees (cwd, session_dir, last_branch, last_seen_at)
@@ -221,20 +285,42 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
       `INSERT OR REPLACE INTO sessions (
         session_id, cwd, file_path, git_branch, session_name, parent_session,
         started_at, ended_at, entry_count, turn_count, branch_count,
-        first_user_msg, touched_files_json, file_mtime_ms, file_size, synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        first_user_msg, touched_files_json, file_mtime_ms, file_size,
+        synced_byte_offset, first_entry_hash, last_entry_hash, synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ),
+    updateSessionTail: db.prepare(
+      `UPDATE sessions SET
+         session_name = ?,
+         ended_at = ?,
+         entry_count = ?,
+         turn_count = ?,
+         branch_count = ?,
+         first_user_msg = ?,
+         touched_files_json = ?,
+         file_mtime_ms = ?,
+         file_size = ?,
+         synced_byte_offset = ?,
+         last_entry_hash = ?,
+         synced_at = ?
+       WHERE session_id = ?`,
     ),
     insertEntry: db.prepare(
       `INSERT OR REPLACE INTO entries (
         session_id, seq, entry_id, parent_id, entry_type, role, timestamp,
         is_active_branch, text_content, thinking_content, tool_name,
-        target_files, is_error, error_summary, model, raw_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        target_files, is_error, error_summary, model,
+        byte_offset, byte_length, line_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
-    insertFts: db.prepare(
-      `INSERT INTO memory_fts (
-        doc_id, scope, session_id, entry_id, timestamp, is_active_branch, title, body
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    insertFtsDoc: db.prepare(
+      `INSERT INTO fts_docs (
+        doc_id, scope, session_id, entry_id, seq, role, git_branch,
+        timestamp, is_active_branch, files_json, title, body
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ),
+    insertFtsIndex: db.prepare(
+      `INSERT INTO memory_fts (rowid, title, body) VALUES (?, ?, ?)`,
     ),
     upsertMilestone: db.prepare(
       `INSERT OR REPLACE INTO milestones (
@@ -253,27 +339,84 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
     updateGitMilestoneBranch: db.prepare(
       "UPDATE milestones SET git_branch = ? WHERE milestone_id = ?",
     ),
-    selectRawJsonAtSeq: db.prepare(
-      "SELECT raw_json FROM entries WHERE session_id = ? AND seq = ?",
+    updateGitFtsBranch: db.prepare(
+      "UPDATE fts_docs SET git_branch = ? WHERE doc_id = ?",
+    ),
+    selectEntryLocatorAtSeq: db.prepare(
+      `SELECT entry_id, byte_offset, byte_length, line_hash, is_active_branch
+       FROM entries WHERE session_id = ? AND seq = ?`,
+    ),
+    selectSessionEntryGraph: db.prepare(
+      `SELECT entry_id, parent_id, entry_type, is_active_branch
+       FROM entries WHERE session_id = ? ORDER BY seq ASC`,
     ),
     updateEntryActive: db.prepare(
       "UPDATE entries SET is_active_branch = ? WHERE session_id = ? AND entry_id = ?",
     ),
-    selectActiveEntryIds: db.prepare(
-      "SELECT entry_id FROM entries WHERE session_id = ? AND is_active_branch = 1",
-    ),
-    selectSessionMilestones: db.prepare(
-      "SELECT milestone_id, entry_id, title, summary FROM milestones WHERE session_id = ?",
+    selectPinMilestonesBySession: db.prepare(
+      "SELECT milestone_id FROM milestones WHERE session_id = ? AND milestone_id LIKE 'pin:%'",
     ),
   };
 }
 
+export function deleteFtsByDocId(stmts: MemoryStatements, docId: string): void {
+  stmts.deleteFtsIndexByDocId.run(docId);
+  stmts.deleteFtsDocByDocId.run(docId);
+}
+
+export function deleteFtsBySession(stmts: MemoryStatements, sessionId: string): void {
+  stmts.deleteFtsIndexBySession.run(sessionId);
+  stmts.deleteFtsDocsBySession.run(sessionId);
+}
+
+export function deleteFtsByWhere(
+  db: DatabaseSync,
+  whereSql: string,
+  params: Array<string | number> = [],
+): void {
+  db.prepare(
+    `DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM fts_docs WHERE ${whereSql})`,
+  ).run(...params);
+  db.prepare(`DELETE FROM fts_docs WHERE ${whereSql}`).run(...params);
+}
+
+/**
+ * Inserts or replaces a paired `(fts_docs, memory_fts)` document.
+ * Always removes any prior doc_id from `memory_fts` BEFORE `fts_docs` so the
+ * contentless FTS5 index never accumulates orphan rowids.
+ */
+export function upsertFtsDoc(stmts: MemoryStatements, doc: FtsDocInput): void {
+  deleteFtsByDocId(stmts, doc.docId);
+  const res = stmts.insertFtsDoc.run(
+    doc.docId,
+    doc.scope,
+    doc.sessionId,
+    doc.entryId,
+    doc.seq,
+    doc.role,
+    doc.gitBranch,
+    doc.timestamp,
+    doc.isActiveBranch ? 1 : 0,
+    doc.filesJson,
+    doc.title,
+    doc.body,
+  );
+  stmts.insertFtsIndex.run(
+    res.lastInsertRowid,
+    tokenizeForFts(doc.title),
+    tokenizeForFts(doc.body),
+  );
+}
+
+export function upsertFtsDocWithDb(db: DatabaseSync, doc: FtsDocInput): void {
+  const stmts = prepareMemoryStatements(db);
+  upsertFtsDoc(stmts, doc);
+}
+
 /**
  * FTS5 keeps superseded index segments after every document update, so repeated
- * re-indexing of the same sessions inflates the database (measured: 114MB ->
- * 170MB over four full re-syncs). Merging segments and then vacuuming brings it
- * back to 113MB, at ~1.1s on a 170MB database. Only worth running on an explicit
- * full re-sync.
+ * re-indexing of the same sessions inflates the database. Merging segments and
+ * vacuuming reclaims that space on an explicit full re-sync.
  */
 export function compactMemoryDb(db: DatabaseSync): void {
   try {
@@ -286,8 +429,9 @@ export function compactMemoryDb(db: DatabaseSync): void {
 
 export const MEMORY_DB_SCHEMA_SUMMARY = `Tables:
 - worktrees(cwd, session_dir, last_branch, last_seen_at)
-- sessions(session_id, cwd, file_path, git_branch, session_name, parent_session, started_at, ended_at, entry_count, turn_count, branch_count, first_user_msg, touched_files_json, file_mtime_ms, file_size, synced_at)
-- entries(id, session_id, seq, entry_id, parent_id, entry_type, role, timestamp, is_active_branch, text_content, thinking_content, tool_name, target_files, is_error, error_summary, model, raw_json) -- UNIQUE(session_id, entry_id)
+- sessions(session_id, cwd, file_path, git_branch, session_name, parent_session, started_at, ended_at, entry_count, turn_count, branch_count, first_user_msg, touched_files_json, file_mtime_ms, file_size, synced_byte_offset, first_entry_hash, last_entry_hash, synced_at)
+- entries(id, session_id, seq, entry_id, parent_id, entry_type, role, timestamp, is_active_branch, text_content, thinking_content, tool_name, target_files, is_error, error_summary, model, byte_offset, byte_length, line_hash) -- UNIQUE(session_id, entry_id); raw JSON lives in sessions.file_path at byte_offset..byte_offset+byte_length
 - milestones(milestone_id, kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary, files_json) -- kind IN ('decision','idea','deadend','note','compaction','branch_summary','label','git_commit')
 - git_commits(sha, short_sha, timestamp, author, refs, subject, body, files_json) -- timestamp is UTC ISO-8601
-- memory_fts(doc_id, scope, session_id, entry_id, timestamp, is_active_branch, title, body) -- FTS5 trigram index; scope IN ('dialogue','thinking','tool','summary','note','git')`;
+- fts_docs(id, doc_id, scope, session_id, entry_id, seq, role, git_branch, timestamp, is_active_branch, files_json, title, body) -- indexed metadata + display text; scope IN ('dialogue','thinking','tool','summary','note','git')
+- memory_fts(title, body) -- contentless FTS5 porter unicode61 index (CJK 1+2-gram); join via memory_fts.rowid = fts_docs.id`;

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { SCHEMA_VERSION, openMemoryDb } from "../src/db.ts";
+import { SCHEMA_VERSION, openMemoryDb, upsertFtsDocWithDb } from "../src/db.ts";
 import { getPiSessionDir } from "../src/paths.ts";
 import {
   listSessions,
@@ -41,12 +41,34 @@ test("bm25 weights land on title/body, not on the unindexed leading columns", (t
 
   // Same lengths, term only in the title vs only in the body. The body document is
   // newer, so with no title boost the tie-break on timestamp puts it first.
-  const insert = db.prepare(
-    `INSERT INTO memory_fts (doc_id, scope, session_id, entry_id, timestamp, is_active_branch, title, body)
-     VALUES (?, 'note', '', '', ?, '1', ?, ?)`,
-  );
-  insert.run("title-doc", "2026-12-01T00:00:00Z", "acme alpha", "unrelated words");
-  insert.run("body-doc", "2026-12-02T00:00:00Z", "unrelated words", "acme alpha");
+  upsertFtsDocWithDb(db, {
+    docId: "title-doc",
+    scope: "note",
+    sessionId: "",
+    entryId: "",
+    seq: null,
+    role: "note",
+    gitBranch: null,
+    timestamp: "2026-12-01T00:00:00Z",
+    isActiveBranch: true,
+    filesJson: "[]",
+    title: "acme alpha",
+    body: "unrelated words",
+  });
+  upsertFtsDocWithDb(db, {
+    docId: "body-doc",
+    scope: "note",
+    sessionId: "",
+    entryId: "",
+    seq: null,
+    role: "note",
+    gitBranch: null,
+    timestamp: "2026-12-02T00:00:00Z",
+    isActiveBranch: true,
+    filesJson: "[]",
+    title: "unrelated words",
+    body: "acme alpha",
+  });
 
   const hits = searchMemory(db, { query: "acme alpha" });
   assert.deepEqual(hits.map((h) => h.docId), ["title-doc", "body-doc"]);
@@ -233,14 +255,14 @@ test("upgrading a v1 database re-indexes entries with the new title format", (t)
 
   // Turn it into what v1 wrote: session title baked into the entry title.
   const old = openMemoryDb(location.dbPath);
-  old.exec("UPDATE memory_fts SET title = 'user | UPGRADE_TOPIC' WHERE scope = 'dialogue'");
+  old.exec("UPDATE fts_docs SET title = 'user | UPGRADE_TOPIC' WHERE scope = 'dialogue'");
   old.exec("PRAGMA user_version = 1");
   old.close();
 
   syncProjectMemory({ cwd: projectDir, agentDir, syncGit: false });
   const db = openMemoryDb(location.dbPath);
   t.after(() => db.close());
-  const row = db.prepare("SELECT title FROM memory_fts WHERE scope = 'dialogue'").get() as { title: string };
+  const row = db.prepare("SELECT title FROM fts_docs WHERE scope = 'dialogue'").get() as { title: string };
   assert.equal(row.title, "user");
   assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, SCHEMA_VERSION);
   assert.equal(searchMemory(db, { query: "UPGRADE_TOPIC" }).length, 1);

@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmS
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { openMemoryDb } from "../src/db.ts";
+import { openMemoryDb, upsertFtsDocWithDb } from "../src/db.ts";
 import { registerMemoryExtension } from "../src/extension.ts";
 import { ensureDatabaseIgnored, getPiSessionDir } from "../src/paths.ts";
 import { buildL0PromptContext, readSessionEntries, resolveSessionId, searchMemory } from "../src/queries.ts";
@@ -423,10 +423,20 @@ test("steady-state sync does not mutate worktrees or duplicate notes, and force 
     `INSERT INTO milestones (milestone_id, kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary, files_json)
      VALUES ('agent-note:keep-me', 'note', '2026-12-12T08:05:00Z', NULL, NULL, NULL, NULL, '[note] (cli) KEEP_STANDALONE', 'KEEP_STANDALONE', '[]')`,
   ).run();
-  db.prepare(
-    `INSERT INTO memory_fts (doc_id, scope, session_id, entry_id, timestamp, is_active_branch, title, body)
-     VALUES ('milestone:agent-note:keep-me', 'note', '', '', '2026-12-12T08:05:00Z', '1', '[note] (cli) KEEP_STANDALONE', 'KEEP_STANDALONE')`,
-  ).run();
+  upsertFtsDocWithDb(db, {
+    docId: "milestone:agent-note:keep-me",
+    scope: "note",
+    sessionId: "",
+    entryId: "",
+    seq: null,
+    role: "note",
+    gitBranch: null,
+    timestamp: "2026-12-12T08:05:00Z",
+    isActiveBranch: true,
+    filesJson: "[]",
+    title: "[note] (cli) KEEP_STANDALONE",
+    body: "KEEP_STANDALONE",
+  });
 
   sync(true);
   assert.equal(searchMemory(db, { query: "KEEP_STANDALONE", scope: "note" }).length, 1);

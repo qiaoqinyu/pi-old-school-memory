@@ -211,7 +211,7 @@ test("relabelling a target updates the milestone text without duplicating it", (
   assert.equal(milestones.c, 1);
 
   const ftsDocs = db
-    .prepare("SELECT COUNT(*) AS c FROM memory_fts WHERE scope = 'note' AND session_id = ?")
+    .prepare("SELECT COUNT(*) AS c FROM fts_docs WHERE scope = 'note' AND session_id = ?")
     .get("inc-sess") as { c: number };
   assert.equal(ftsDocs.c, 1, "no duplicate FTS document for the relabelled milestone");
 });
@@ -239,7 +239,7 @@ test("an appended compaction is indexed once and stays searchable", (t) => {
 
   assert.equal(searchMemory(db, { query: "COMPACT_SUMMARY", scope: "summary" }).length, 1);
   const docs = db
-    .prepare("SELECT COUNT(*) AS c FROM memory_fts WHERE scope = 'summary' AND session_id = ?")
+    .prepare("SELECT COUNT(*) AS c FROM fts_docs WHERE scope = 'summary' AND session_id = ?")
     .get("inc-sess") as { c: number };
   assert.equal(docs.c, 1);
 });
