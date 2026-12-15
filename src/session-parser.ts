@@ -713,6 +713,7 @@ export interface ParseSessionTailOptions {
   sessionId: string;
   cwd: string;
   gitBranch: string | null;
+  prevStartedAt?: string | null;
 }
 
 export interface ParsedTailResult {
@@ -726,6 +727,7 @@ export interface ParsedTailResult {
   newTurnCount: number;
   newTouchedFiles: string[];
   newEndedAt: string | null;
+  newStartedAt?: string | null;
 }
 
 export function parseSessionTail(
@@ -742,6 +744,7 @@ export function parseSessionTail(
     newTurnCount: 0,
     newTouchedFiles: [],
     newEndedAt: null,
+    newStartedAt: options.prevStartedAt ?? null,
   };
 
   let fd: number | undefined;
@@ -792,6 +795,7 @@ export function parseSessionTail(
   let firstUserMsg: string | null = null;
   let newTurnCount = 0;
   let newEndedAt: string | null = null;
+  let startedAt = options.prevStartedAt ?? null;
   let prevLegacyId = options.prevLegacyId;
 
   for (let i = 0; i < records.length; i++) {
@@ -811,8 +815,9 @@ export function parseSessionTail(
       typeof scanned.rec.timestamp === "string" && scanned.rec.timestamp
         ? scanned.rec.timestamp
         : null;
-    if (ts && (!newEndedAt || ts > newEndedAt)) {
-      newEndedAt = ts;
+    if (ts) {
+      if (!startedAt || ts < startedAt) startedAt = ts;
+      if (!newEndedAt || ts > newEndedAt) newEndedAt = ts;
     }
 
     const outcome = normalizeScannedRecord({
@@ -822,7 +827,7 @@ export function parseSessionTail(
       parentId,
       isActiveBranch: true,
       sessionId: options.sessionId,
-      fallbackTimestamp: newEndedAt ?? "",
+      fallbackTimestamp: startedAt ?? "",
       gitBranch: options.gitBranch,
     });
 
@@ -859,5 +864,6 @@ export function parseSessionTail(
     newTurnCount,
     newTouchedFiles: Array.from(touchedFilesSet),
     newEndedAt,
+    newStartedAt: startedAt,
   };
 }

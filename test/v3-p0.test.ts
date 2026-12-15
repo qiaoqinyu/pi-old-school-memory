@@ -699,8 +699,8 @@ test("incremental tail sync handles head/tail rewrites, partial trailing lines, 
   assert.equal(searchMemory(db, { query: "FLUSHED_NOTE_REAL", scope: "note" }).length, 1);
   assert.equal(
     searchMemory(db, { query: "TEMP_PIN_FALLBACK", scope: "note" }).length,
-    0,
-    "obsolete pin: row must be cleaned up when real note arrives",
+    1,
+    "unmatched provisional pin must survive until a matching note arrives",
   );
 
   appendFileSync(

@@ -246,9 +246,12 @@ export interface FtsDocInput {
 export interface MemoryStatements {
   deleteEntries: StatementSync;
   deleteMilestones: StatementSync;
+  deleteMilestonesExceptPins: StatementSync;
   deleteMilestoneById: StatementSync;
   deleteFtsIndexBySession: StatementSync;
   deleteFtsDocsBySession: StatementSync;
+  deleteFtsIndexBySessionExceptPins: StatementSync;
+  deleteFtsDocsBySessionExceptPins: StatementSync;
   deleteFtsIndexByDocId: StatementSync;
   deleteFtsDocByDocId: StatementSync;
   deleteSession: StatementSync;
@@ -268,6 +271,19 @@ export interface MemoryStatements {
   updateEntryActive: StatementSync;
   selectPinMilestonesBySession: StatementSync;
   selectStandalonePinMilestones: StatementSync;
+  selectEntrySeq: StatementSync;
+  selectProvisionalSessionPins: StatementSync;
+  selectProvisionalStandalonePins: StatementSync;
+  selectSessionSupersedesTargets: StatementSync;
+  selectAllSessionSupersedesTargets: StatementSync;
+  selectSessionMilestoneIds: StatementSync;
+  selectMilestoneSupersedes: StatementSync;
+  selectMilestoneForRestore: StatementSync;
+  countSuperseders: StatementSync;
+  isMilestoneReferenced: StatementSync;
+  retargetSupersedes: StatementSync;
+  updateMilestoneStatus: StatementSync;
+  updateFtsStatusByDocId: StatementSync;
 }
 
 /** Statements are prepared once per sync instead of once per session file. */
@@ -275,11 +291,22 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
   return {
     deleteEntries: db.prepare("DELETE FROM entries WHERE session_id = ?"),
     deleteMilestones: db.prepare("DELETE FROM milestones WHERE session_id = ?"),
+    deleteMilestonesExceptPins: db.prepare(
+      "DELETE FROM milestones WHERE session_id = ? AND milestone_id NOT LIKE 'pin:%'",
+    ),
     deleteMilestoneById: db.prepare("DELETE FROM milestones WHERE milestone_id = ?"),
     deleteFtsIndexBySession: db.prepare(
       "DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM fts_docs WHERE session_id = ?)",
     ),
     deleteFtsDocsBySession: db.prepare("DELETE FROM fts_docs WHERE session_id = ?"),
+    deleteFtsIndexBySessionExceptPins: db.prepare(
+      `DELETE FROM memory_fts WHERE rowid IN (
+         SELECT id FROM fts_docs WHERE session_id = ? AND doc_id NOT LIKE 'milestone:pin:%'
+       )`,
+    ),
+    deleteFtsDocsBySessionExceptPins: db.prepare(
+      "DELETE FROM fts_docs WHERE session_id = ? AND doc_id NOT LIKE 'milestone:pin:%'",
+    ),
     deleteFtsIndexByDocId: db.prepare(
       "DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM fts_docs WHERE doc_id = ?)",
     ),
@@ -304,6 +331,7 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
     updateSessionTail: db.prepare(
       `UPDATE sessions SET
          session_name = ?,
+         started_at = ?,
          ended_at = ?,
          entry_count = ?,
          turn_count = ?,
@@ -375,6 +403,61 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
          AND kind = ?
          AND summary = ?`,
     ),
+    selectEntrySeq: db.prepare(
+      "SELECT seq FROM entries WHERE session_id = ? AND entry_id = ?",
+    ),
+    selectProvisionalSessionPins: db.prepare(
+      `SELECT milestone_id, kind, timestamp, session_id, entry_id, git_branch,
+              commit_sha, title, summary, files_json, status, supersedes_id
+       FROM milestones
+       WHERE session_id = ? AND milestone_id LIKE 'pin:%'
+       ORDER BY timestamp ASC, milestone_id ASC`,
+    ),
+    selectProvisionalStandalonePins: db.prepare(
+      `SELECT milestone_id, kind, timestamp, session_id, entry_id, git_branch,
+              commit_sha, title, summary, files_json, status, supersedes_id
+       FROM milestones
+       WHERE session_id IS NULL AND milestone_id LIKE 'pin:standalone:%'
+       ORDER BY timestamp ASC, milestone_id ASC`,
+    ),
+    selectSessionSupersedesTargets: db.prepare(
+      `SELECT DISTINCT supersedes_id FROM milestones
+       WHERE session_id = ?
+         AND supersedes_id IS NOT NULL AND supersedes_id != ''
+         AND milestone_id NOT LIKE 'pin:%'`,
+    ),
+    selectAllSessionSupersedesTargets: db.prepare(
+      `SELECT DISTINCT supersedes_id FROM milestones
+       WHERE session_id IS NOT NULL
+         AND supersedes_id IS NOT NULL AND supersedes_id != ''
+         AND milestone_id != supersedes_id`,
+    ),
+    selectSessionMilestoneIds: db.prepare(
+      `SELECT milestone_id FROM milestones
+       WHERE session_id = ? AND milestone_id NOT LIKE 'pin:%'`,
+    ),
+    selectMilestoneSupersedes: db.prepare(
+      "SELECT supersedes_id FROM milestones WHERE milestone_id = ?",
+    ),
+    selectMilestoneForRestore: db.prepare(
+      `SELECT milestone_id, kind, timestamp, session_id, entry_id, status
+       FROM milestones WHERE milestone_id = ?`,
+    ),
+    countSuperseders: db.prepare(
+      "SELECT COUNT(*) AS n FROM milestones WHERE supersedes_id = ? AND milestone_id != ?",
+    ),
+    isMilestoneReferenced: db.prepare(
+      "SELECT 1 AS found FROM milestones WHERE supersedes_id = ? AND milestone_id != ? LIMIT 1",
+    ),
+    retargetSupersedes: db.prepare(
+      "UPDATE milestones SET supersedes_id = ? WHERE supersedes_id = ? AND milestone_id != ?",
+    ),
+    updateMilestoneStatus: db.prepare(
+      "UPDATE milestones SET status = ? WHERE milestone_id = ?",
+    ),
+    updateFtsStatusByDocId: db.prepare(
+      "UPDATE fts_docs SET status = ? WHERE doc_id = ?",
+    ),
   };
 }
 
@@ -383,9 +466,18 @@ export function deleteFtsByDocId(stmts: MemoryStatements, docId: string): void {
   stmts.deleteFtsDocByDocId.run(docId);
 }
 
-export function deleteFtsBySession(stmts: MemoryStatements, sessionId: string): void {
-  stmts.deleteFtsIndexBySession.run(sessionId);
-  stmts.deleteFtsDocsBySession.run(sessionId);
+export function deleteFtsBySession(
+  stmts: MemoryStatements,
+  sessionId: string,
+  preserveProvisionalPins = false,
+): void {
+  if (preserveProvisionalPins) {
+    stmts.deleteFtsIndexBySessionExceptPins.run(sessionId);
+    stmts.deleteFtsDocsBySessionExceptPins.run(sessionId);
+  } else {
+    stmts.deleteFtsIndexBySession.run(sessionId);
+    stmts.deleteFtsDocsBySession.run(sessionId);
+  }
 }
 
 export function deleteFtsByWhere(

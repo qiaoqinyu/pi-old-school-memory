@@ -21,12 +21,17 @@ import {
   resolveProjectLocation,
 } from "./git.ts";
 import { findLegacyDatabases, importLegacyDatabases } from "./legacy.ts";
-import { ingestNoteLogs, notesLogPath } from "./notes.ts";
+import {
+  ingestNoteLogs,
+  notesLogPath,
+  readNoteLogDeclaredStatuses,
+} from "./notes.ts";
 import { ensureDatabaseIgnored, getPiSessionDir } from "./paths.ts";
 import {
   computeActiveBranchState,
   firstLine,
   hashRawLine,
+  MEMORY_NOTE_CUSTOM_TYPE,
   parseSessionJsonlFile,
   parseSessionTail,
   readRawLineAtOffset,
@@ -34,7 +39,9 @@ import {
 } from "./session-parser.ts";
 import {
   isNoteKind,
+  isNoteStatus,
   type GitCommitRecord,
+  type NoteStatus,
   type ParsedMilestone,
   type ParsedSessionEntry,
   type ParsedSessionFile,
@@ -214,16 +221,217 @@ function writeEntry(
   }
 }
 
+interface SupersessionContext {
+  affectedTargets: Set<string>;
+  supersedesAliases: Map<string, string>;
+}
+
+function newSupersessionContext(): SupersessionContext {
+  return { affectedTargets: new Set(), supersedesAliases: new Map() };
+}
+
+function resolveSupersedesAlias(
+  ctx: SupersessionContext | undefined,
+  id: string | null | undefined,
+): string | null {
+  if (!id) return null;
+  if (!ctx) return id;
+  let current = id;
+  const seen = new Set<string>();
+  while (ctx.supersedesAliases.has(current) && !seen.has(current)) {
+    seen.add(current);
+    current = ctx.supersedesAliases.get(current)!;
+  }
+  return current || null;
+}
+
+function addAffectedTarget(
+  ctx: SupersessionContext,
+  target: string | null | undefined,
+): void {
+  const resolved = resolveSupersedesAlias(ctx, target);
+  if (resolved) ctx.affectedTargets.add(resolved);
+}
+
+function removeMilestoneAndFts(
+  stmts: MemoryStatements,
+  milestoneId: string,
+): void {
+  deleteFtsByDocId(stmts, `milestone:${milestoneId}`);
+  stmts.deleteMilestoneById.run(milestoneId);
+}
+
+function collectSessionSupersedesTargets(
+  stmts: MemoryStatements,
+  ctx: SupersessionContext,
+  sessionId: string,
+  includeProvisionalPins = false,
+): void {
+  for (const row of stmts.selectSessionSupersedesTargets.all(sessionId) as Array<{
+    supersedes_id: string | null;
+  }>) {
+    addAffectedTarget(ctx, row.supersedes_id);
+  }
+  if (includeProvisionalPins) {
+    for (const pin of stmts.selectProvisionalSessionPins.all(
+      sessionId,
+    ) as ProvisionalPinRow[]) {
+      addAffectedTarget(ctx, pin.supersedes_id);
+    }
+  }
+}
+
+interface ProvisionalPinRow {
+  milestone_id: string;
+  kind: string;
+  timestamp: string;
+  session_id: string | null;
+  entry_id: string | null;
+  git_branch: string | null;
+  commit_sha: string | null;
+  title: string;
+  summary: string;
+  files_json: string;
+  status: string;
+  supersedes_id: string | null;
+}
+
+function pinTargetMatches(ms: ParsedMilestone, pin: ProvisionalPinRow): boolean {
+  const pinEntry =
+    typeof pin.entry_id === "string" && pin.entry_id.trim()
+      ? pin.entry_id
+      : null;
+  const msEntry =
+    typeof ms.entryId === "string" && ms.entryId.trim() ? ms.entryId : null;
+  if (pinEntry !== null) {
+    if (msEntry === null || pinEntry !== msEntry) return false;
+  }
+  return true;
+}
+
+function consumePinsForNotes(
+  stmts: MemoryStatements,
+  notes: ReadonlyArray<ParsedMilestone>,
+  pins: ProvisionalPinRow[],
+  ctx: SupersessionContext,
+  kind: "session" | "standalone",
+): void {
+  if (notes.length === 0 || pins.length === 0) return;
+  for (const ms of notes) {
+    const candidateIndices: Array<{ index: number; referenced: boolean }> = [];
+    for (let i = 0; i < pins.length; i++) {
+      const pin = pins[i]!;
+      if (pin.kind !== ms.kind || pin.summary !== ms.summary) continue;
+      if (!pinTargetMatches(ms, pin)) continue;
+      const found = stmts.isMilestoneReferenced.get(
+        pin.milestone_id,
+        pin.milestone_id,
+      ) as { found?: number } | undefined;
+      const referenced = found !== undefined;
+      const pinEntry =
+        typeof pin.entry_id === "string" && pin.entry_id.trim()
+          ? pin.entry_id
+          : null;
+      const msEntry =
+        typeof ms.entryId === "string" && ms.entryId.trim()
+          ? ms.entryId
+          : null;
+      // Without an exact session anchor and target match, a referenced
+      // provisional ID is ambiguous; preserve it rather than orphan its
+      // supersedes_id reference.
+      const exactProven =
+        kind === "session" &&
+        pinEntry !== null &&
+        msEntry !== null &&
+        pinEntry === msEntry;
+      if (referenced && !exactProven) continue;
+      candidateIndices.push({ index: i, referenced });
+    }
+    if (candidateIndices.length === 0) continue;
+    candidateIndices.sort((a, b) => {
+      if (a.referenced !== b.referenced) return a.referenced ? 1 : -1;
+      const pa = pins[a.index]!;
+      const pb = pins[b.index]!;
+      return (
+        pa.timestamp.localeCompare(pb.timestamp) ||
+        pa.milestone_id.localeCompare(pb.milestone_id)
+      );
+    });
+    const chosenEntry = candidateIndices[0]!;
+    const pin = pins[chosenEntry.index]!;
+
+    addAffectedTarget(ctx, pin.supersedes_id);
+    removeMilestoneAndFts(stmts, pin.milestone_id);
+    if (chosenEntry.referenced) {
+      stmts.retargetSupersedes.run(
+        ms.milestoneId,
+        pin.milestone_id,
+        pin.milestone_id,
+      );
+    }
+    ctx.supersedesAliases.set(pin.milestone_id, ms.milestoneId);
+    pins.splice(chosenEntry.index, 1);
+  }
+}
+
+function consumeProvisionalSessionPins(
+  stmts: MemoryStatements,
+  sessionId: string,
+  notes: ReadonlyArray<ParsedMilestone>,
+  ctx: SupersessionContext,
+): void {
+  if (notes.length === 0) return;
+  const pins = stmts.selectProvisionalSessionPins.all(
+    sessionId,
+  ) as ProvisionalPinRow[];
+  consumePinsForNotes(stmts, notes, pins, ctx, "session");
+}
+
+function consumeProvisionalStandalonePins(
+  stmts: MemoryStatements,
+  notes: ReadonlyArray<ParsedMilestone>,
+  ctx: SupersessionContext,
+): void {
+  if (notes.length === 0) return;
+  const pins = stmts.selectProvisionalStandalonePins.all() as ProvisionalPinRow[];
+  consumePinsForNotes(stmts, notes, pins, ctx, "standalone");
+}
+
+function removeObsoleteStandalonePins(
+  stmts: MemoryStatements,
+  milestones: ReadonlyArray<ParsedMilestone>,
+  ctx: SupersessionContext,
+): void {
+  consumeProvisionalStandalonePins(
+    stmts,
+    milestones.filter((ms) => isNoteKind(ms.kind)),
+    ctx,
+  );
+}
+
 function writeMilestone(
   stmts: MemoryStatements,
   ms: ParsedMilestone,
   sessionId: string,
   effectiveBranch: string | null,
   seqByEntryId?: ReadonlyMap<string, number>,
+  ctx?: SupersessionContext,
 ): void {
   const msBranch = ms.gitBranch ?? effectiveBranch;
   const filesJson = JSON.stringify(ms.files);
   const status = ms.status ?? "active";
+  const supersedesId = resolveSupersedesAlias(ctx, ms.supersedesId ?? null);
+  if (ctx) {
+    const old = stmts.selectMilestoneSupersedes.get(ms.milestoneId) as
+      | { supersedes_id: string | null }
+      | undefined;
+    if (
+      old?.supersedes_id &&
+      resolveSupersedesAlias(ctx, old.supersedes_id) !== supersedesId
+    ) {
+      addAffectedTarget(ctx, old.supersedes_id);
+    }
+  }
   stmts.upsertMilestone.run(
     ms.milestoneId,
     ms.kind,
@@ -236,7 +444,7 @@ function writeMilestone(
     ms.summary,
     filesJson,
     status,
-    ms.supersedesId ?? null,
+    supersedesId,
   );
 
   upsertFtsDoc(stmts, {
@@ -257,23 +465,6 @@ function writeMilestone(
     body: ms.summary,
     status,
   });
-}
-
-function removeObsoleteStandalonePins(
-  stmts: MemoryStatements,
-  milestones: ReadonlyArray<ParsedMilestone>,
-): void {
-  for (const ms of milestones) {
-    if (!isNoteKind(ms.kind)) continue;
-    const standalonePins = stmts.selectStandalonePinMilestones.all(
-      ms.kind,
-      ms.summary,
-    ) as Array<{ milestone_id: string }>;
-    for (const pin of standalonePins) {
-      stmts.deleteMilestoneById.run(pin.milestone_id);
-      deleteFtsByDocId(stmts, `milestone:${pin.milestone_id}`);
-    }
-  }
 }
 
 // SQLite caps bound parameters per statement; a large /tree switch must not exceed it.
@@ -409,11 +600,13 @@ function applySessionTailIntoDb(
   mtimeMs: number,
   fileSize: number,
   syncedAt: string,
+  supersessionCtx: SupersessionContext,
 ): void {
   const effectiveBranch = prev.gitBranch;
+  const nextStartedAt = tail.newStartedAt ?? prev.startedAt;
   const ctx: SessionWriteContext = {
     sessionId: prev.sessionId,
-    startedAt: prev.startedAt,
+    startedAt: nextStartedAt,
     gitBranch: effectiveBranch,
   };
 
@@ -482,53 +675,81 @@ function applySessionTailIntoDb(
       applyActiveFlags(db, stmts, prev.sessionId, toDeactivate, false);
       applyActiveFlags(db, stmts, prev.sessionId, toActivate, true);
     }
+  }
 
-    const seqByEntryId = new Map<string, number>();
-    for (const entry of tail.entries) {
-      seqByEntryId.set(entry.entryId, entry.seq);
-    }
+  // Resolve target entries that live earlier in the session (labels, notes) so
+  // tail milestones carry the same seq as a full parse without re-reading L2.
+  const seqByEntryId = new Map<string, number>();
+  for (const entry of tail.entries) {
+    seqByEntryId.set(entry.entryId, entry.seq);
+  }
+  const neededSeqs = new Set<string>();
+  for (const ms of tail.milestones) {
+    if (ms.entryId) neededSeqs.add(ms.entryId);
+  }
+  for (const targetId of tail.labelUpdates.keys()) {
+    neededSeqs.add(targetId);
+  }
+  for (const entryId of neededSeqs) {
+    if (seqByEntryId.has(entryId)) continue;
+    const row = stmts.selectEntrySeq.get(prev.sessionId, entryId) as
+      | { seq: number }
+      | undefined;
+    if (row) seqByEntryId.set(entryId, row.seq);
+  }
 
-    if (tail.milestones.some((ms) => isNoteKind(ms.kind))) {
-      const pins = stmts.selectPinMilestonesBySession.all(
+  const tailNotes = tail.milestones.filter((ms) => isNoteKind(ms.kind));
+  if (tailNotes.length > 0) {
+    consumeProvisionalSessionPins(
+      stmts,
+      prev.sessionId,
+      tailNotes,
+      supersessionCtx,
+    );
+    removeObsoleteStandalonePins(stmts, tail.milestones, supersessionCtx);
+  }
+
+  for (const ms of tail.milestones) {
+    writeMilestone(
+      stmts,
+      ms,
+      prev.sessionId,
+      effectiveBranch,
+      seqByEntryId,
+      supersessionCtx,
+    );
+  }
+
+  for (const [targetId, info] of tail.labelUpdates.entries()) {
+    const milestoneId = `label:${prev.sessionId}:${targetId}`;
+    if (info.label === null) {
+      const old = stmts.selectMilestoneSupersedes.get(milestoneId) as
+        | { supersedes_id: string | null }
+        | undefined;
+      if (old?.supersedes_id) {
+        addAffectedTarget(supersessionCtx, old.supersedes_id);
+      }
+      removeMilestoneAndFts(stmts, milestoneId);
+    } else {
+      writeMilestone(
+        stmts,
+        {
+          milestoneId,
+          kind: "label",
+          timestamp: info.timestamp,
+          sessionId: prev.sessionId,
+          entryId: targetId,
+          gitBranch: effectiveBranch,
+          commitSha: null,
+          title: `[label] ${firstLine(info.label, 100)}`,
+          summary: info.label,
+          files: [],
+        },
         prev.sessionId,
-      ) as Array<{ milestone_id: string }>;
-      for (const pin of pins) {
-        stmts.deleteMilestoneById.run(pin.milestone_id);
-        deleteFtsByDocId(stmts, `milestone:${pin.milestone_id}`);
-      }
-      removeObsoleteStandalonePins(stmts, tail.milestones);
-    }
-
-    for (const ms of tail.milestones) {
-      writeMilestone(stmts, ms, prev.sessionId, effectiveBranch, seqByEntryId);
-    }
-
-    for (const [targetId, info] of tail.labelUpdates.entries()) {
-      const milestoneId = `label:${prev.sessionId}:${targetId}`;
-      const docId = `milestone:${milestoneId}`;
-      if (info.label === null) {
-        stmts.deleteMilestoneById.run(milestoneId);
-        deleteFtsByDocId(stmts, docId);
-      } else {
-        writeMilestone(
-          stmts,
-          {
-            milestoneId,
-            kind: "label",
-            timestamp: info.timestamp,
-            sessionId: prev.sessionId,
-            entryId: targetId,
-            gitBranch: effectiveBranch,
-            commitSha: null,
-            title: `[label] ${firstLine(info.label, 100)}`,
-            summary: info.label,
-            files: [],
-          },
-          prev.sessionId,
-          effectiveBranch,
-          seqByEntryId,
-        );
-      }
+        effectiveBranch,
+        seqByEntryId,
+        supersessionCtx,
+      );
     }
   }
 
@@ -550,6 +771,7 @@ function applySessionTailIntoDb(
 
   stmts.updateSessionTail.run(
     tail.sessionName ?? prev.sessionName,
+    nextStartedAt,
     nextEndedAt,
     prev.entryCount + tail.entries.length,
     prev.turnCount + tail.newTurnCount,
@@ -574,6 +796,8 @@ function indexFullSessionIntoDb(
   fileSize: number,
   syncedAt: string,
   alreadyCleared: boolean,
+  supersessionCtx: SupersessionContext,
+  preIndexedMilestoneIds?: ReadonlySet<string>,
 ): void {
   // Preserve previously captured git branch on historical sessions
   const effectiveBranch = existing?.gitBranch ?? gitBranch;
@@ -584,11 +808,32 @@ function indexFullSessionIntoDb(
     gitBranch: effectiveBranch,
   };
 
-  if (!alreadyCleared) {
-    if (existing && existing.sessionId !== parsed.sessionId) {
-      deleteSessionData(stmts, existing.sessionId);
+  const indexedBefore = new Set<string>();
+  if (alreadyCleared) {
+    if (preIndexedMilestoneIds) {
+      for (const id of preIndexedMilestoneIds) indexedBefore.add(id);
     }
-    deleteSessionData(stmts, parsed.sessionId);
+  } else {
+    if (existing && existing.sessionId !== parsed.sessionId) {
+      for (const row of stmts.selectSessionMilestoneIds.all(
+        existing.sessionId,
+      ) as Array<{ milestone_id: string }>) {
+        indexedBefore.add(row.milestone_id);
+      }
+      collectSessionSupersedesTargets(
+        stmts,
+        supersessionCtx,
+        existing.sessionId,
+      );
+      deleteSessionData(stmts, existing.sessionId, true);
+    }
+    for (const row of stmts.selectSessionMilestoneIds.all(
+      parsed.sessionId,
+    ) as Array<{ milestone_id: string }>) {
+      indexedBefore.add(row.milestone_id);
+    }
+    collectSessionSupersedesTargets(stmts, supersessionCtx, parsed.sessionId);
+    deleteSessionData(stmts, parsed.sessionId, true);
   }
 
   writeSessionRow(stmts, parsed, effectiveBranch, mtimeMs, fileSize, syncedAt);
@@ -599,17 +844,50 @@ function indexFullSessionIntoDb(
     writeEntry(stmts, ctx, entry);
   }
 
-  removeObsoleteStandalonePins(stmts, parsed.milestones);
+  const noteMilestones = parsed.milestones.filter((ms) => isNoteKind(ms.kind));
+  // A rewritten session replays notes that were already indexed before this
+  // pass; only newly flushed note entries should consume provisional pins.
+  const newNoteMilestones = noteMilestones.filter(
+    (ms) => !indexedBefore.has(ms.milestoneId),
+  );
+  if (newNoteMilestones.length > 0) {
+    consumeProvisionalSessionPins(
+      stmts,
+      parsed.sessionId,
+      newNoteMilestones,
+      supersessionCtx,
+    );
+    removeObsoleteStandalonePins(
+      stmts,
+      newNoteMilestones,
+      supersessionCtx,
+    );
+  }
 
   for (const ms of parsed.milestones) {
-    writeMilestone(stmts, ms, parsed.sessionId, effectiveBranch, seqByEntryId);
+    writeMilestone(
+      stmts,
+      ms,
+      parsed.sessionId,
+      effectiveBranch,
+      seqByEntryId,
+      supersessionCtx,
+    );
   }
 }
 
-function deleteSessionData(stmts: MemoryStatements, sessionId: string): void {
+function deleteSessionData(
+  stmts: MemoryStatements,
+  sessionId: string,
+  preserveProvisionalPins = false,
+): void {
   stmts.deleteEntries.run(sessionId);
-  stmts.deleteMilestones.run(sessionId);
-  deleteFtsBySession(stmts, sessionId);
+  if (preserveProvisionalPins) {
+    stmts.deleteMilestonesExceptPins.run(sessionId);
+  } else {
+    stmts.deleteMilestones.run(sessionId);
+  }
+  deleteFtsBySession(stmts, sessionId, preserveProvisionalPins);
   stmts.deleteSession.run(sessionId);
 }
 
@@ -711,6 +989,105 @@ function indexGitCommitsIntoDb(
   return addedOrUpdated;
 }
 
+function readSessionNoteDeclaredStatus(
+  db: DatabaseSync,
+  targetId: string,
+  sessionId: string | null,
+): NoteStatus | null {
+  if (!sessionId) return null;
+  const prefix = `entry:${sessionId}:`;
+  if (!targetId.startsWith(prefix)) return null;
+  const entryId = targetId.slice(prefix.length);
+  if (!entryId) return null;
+  const sessionRow = db
+    .prepare("SELECT file_path FROM sessions WHERE session_id = ?")
+    .get(sessionId) as { file_path: string } | undefined;
+  if (!sessionRow) return null;
+  const entryRow = db
+    .prepare(
+      "SELECT byte_offset, byte_length FROM entries WHERE session_id = ? AND entry_id = ?",
+    )
+    .get(sessionId, entryId) as
+    | { byte_offset: number; byte_length: number }
+    | undefined;
+  if (!entryRow) return null;
+  const raw = readRawLineAtOffset(
+    sessionRow.file_path,
+    entryRow.byte_offset,
+    entryRow.byte_length,
+  );
+  if (raw === null) return null;
+  try {
+    const rec = JSON.parse(raw) as {
+      type?: string;
+      customType?: string;
+      data?: unknown;
+    };
+    if (
+      rec.type !== "custom" ||
+      (rec.customType !== MEMORY_NOTE_CUSTOM_TYPE &&
+        rec.customType !== "pi-memory:note")
+    ) {
+      return null;
+    }
+    const data =
+      rec.data && typeof rec.data === "object"
+        ? (rec.data as Record<string, unknown>)
+        : null;
+    if (!data) return null;
+    return typeof data.status === "string" && isNoteStatus(data.status)
+      ? data.status
+      : "active";
+  } catch {
+    return null;
+  }
+}
+
+function restoreOrphanedSupersessionTargets(
+  db: DatabaseSync,
+  stmts: MemoryStatements,
+  ctx: SupersessionContext,
+  notesLogPaths: string[],
+): void {
+  if (ctx.affectedTargets.size === 0) return;
+  const targets = new Set<string>();
+  for (const id of ctx.affectedTargets) {
+    const resolved = resolveSupersedesAlias(ctx, id);
+    if (resolved) targets.add(resolved);
+  }
+
+  let standaloneStatuses: Map<string, NoteStatus> | null = null;
+  for (const targetId of targets) {
+    const target = stmts.selectMilestoneForRestore.get(targetId) as
+      | {
+          milestone_id: string;
+          kind: string;
+          session_id: string | null;
+          status: string;
+        }
+      | undefined;
+    if (!target) continue;
+    const incoming = stmts.countSuperseders.get(targetId, targetId) as {
+      n: number;
+    };
+    if (incoming.n > 0) continue;
+
+    let declared: NoteStatus | null = null;
+    if (targetId.startsWith("agent-note:")) {
+      if (!standaloneStatuses) {
+        standaloneStatuses = readNoteLogDeclaredStatuses(notesLogPaths);
+      }
+      declared = standaloneStatuses.get(targetId) ?? null;
+    } else if (targetId.startsWith("entry:")) {
+      declared = readSessionNoteDeclaredStatus(db, targetId, target.session_id);
+    }
+    if (declared === null) continue;
+
+    stmts.updateMilestoneStatus.run(declared, targetId);
+    stmts.updateFtsStatusByDocId.run(declared, `milestone:${targetId}`);
+  }
+}
+
 type PendingSessionWrite =
   | {
       kind: "full";
@@ -738,6 +1115,7 @@ function syncProjectMemoryOnDb(
   const nowIso = new Date().toISOString();
   const force = options.force === true;
   const stmts = prepareMemoryStatements(db);
+  const supersessionCtx = newSupersessionContext();
 
   // 1. Register discovered worktrees + any explicit session dirs (skip write tx if unchanged)
   const existingWorktrees = new Map<
@@ -804,12 +1182,11 @@ function syncProjectMemoryOnDb(
   const legacyDbs = findLegacyDatabases(location);
   const legacyImport = importLegacyDatabases(db, location, legacyDbs);
 
-  ingestNoteLogs(
-    db,
-    stmts,
-    [notesLogPath(location.dbPath), ...legacyDbs.map(notesLogPath)],
-    force,
-  );
+  const notesLogPaths = [
+    notesLogPath(location.dbPath),
+    ...legacyDbs.map(notesLogPath),
+  ];
+  ingestNoteLogs(db, stmts, notesLogPaths, force);
 
   // 3. Scan all registered worktrees (including deleted worktrees whose Pi JSONL logs remain!)
   const watchedWorktrees = db
@@ -865,15 +1242,37 @@ function syncProjectMemoryOnDb(
     });
   }
 
+  const forceIndexedMilestoneIds = new Set<string>();
   if (force) {
     runInTransaction(db, () => {
+      for (const row of stmts.selectAllSessionSupersedesTargets.all() as Array<{
+        supersedes_id: string | null;
+      }>) {
+        addAffectedTarget(supersessionCtx, row.supersedes_id);
+      }
+      for (const row of db
+        .prepare(
+          "SELECT milestone_id FROM milestones WHERE session_id IS NOT NULL AND milestone_id NOT LIKE 'pin:%'",
+        )
+        .all() as Array<{ milestone_id: string }>) {
+        forceIndexedMilestoneIds.add(row.milestone_id);
+      }
       db.exec("DELETE FROM entries;");
       db.exec("DELETE FROM sessions;");
-      db.exec("DELETE FROM milestones WHERE session_id IS NOT NULL;");
+      db.exec(
+        "DELETE FROM milestones WHERE session_id IS NOT NULL AND milestone_id NOT LIKE 'pin:%';",
+      );
       deleteFtsByWhere(
         db,
-        "scope IN ('dialogue', 'thinking', 'tool', 'summary') OR (scope = 'note' AND session_id != '')",
+        "((scope IN ('dialogue', 'thinking', 'tool', 'summary') OR (scope = 'note' AND session_id != '')) AND doc_id NOT LIKE 'milestone:pin:%')",
       );
+      restoreOrphanedSupersessionTargets(
+        db,
+        stmts,
+        supersessionCtx,
+        notesLogPaths,
+      );
+      supersessionCtx.affectedTargets.clear();
     });
   }
 
@@ -897,6 +1296,7 @@ function syncProjectMemoryOnDb(
             item.mtimeMs,
             item.fileSize,
             nowIso,
+            supersessionCtx,
           );
         } else {
           indexFullSessionIntoDb(
@@ -908,9 +1308,18 @@ function syncProjectMemoryOnDb(
             item.fileSize,
             nowIso,
             force,
+            supersessionCtx,
+            forceIndexedMilestoneIds,
           );
         }
       }
+      restoreOrphanedSupersessionTargets(
+        db,
+        stmts,
+        supersessionCtx,
+        notesLogPaths,
+      );
+      supersessionCtx.affectedTargets.clear();
     });
     pendingWrites.length = 0;
   };
@@ -959,6 +1368,7 @@ function syncProjectMemoryOnDb(
           sessionId: prev.sessionId,
           cwd: wt.cwd,
           gitBranch: prev.gitBranch ?? branchGuess,
+          prevStartedAt: prev.startedAt,
         });
         pendingWrites.push({
           kind: "tail",
@@ -999,8 +1409,16 @@ function syncProjectMemoryOnDb(
   if (!force && removedIds.length > 0) {
     runInTransaction(db, () => {
       for (const sessionId of removedIds) {
+        collectSessionSupersedesTargets(stmts, supersessionCtx, sessionId, true);
         deleteSessionData(stmts, sessionId);
       }
+      restoreOrphanedSupersessionTargets(
+        db,
+        stmts,
+        supersessionCtx,
+        notesLogPaths,
+      );
+      supersessionCtx.affectedTargets.clear();
     });
   }
 

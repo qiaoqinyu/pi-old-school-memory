@@ -208,3 +208,24 @@ export function ingestNoteLogs(
 
   return pending.length;
 }
+
+export function readNoteLogDeclaredStatuses(
+  logPaths: string[],
+): Map<string, NoteStatus> {
+  const statuses = new Map<string, NoteStatus>();
+  for (const path of logPaths) {
+    let content: string;
+    try {
+      content = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const note = parseNoteLine(line);
+      if (!note) continue;
+      statuses.set(`${NOTE_MILESTONE_PREFIX}${note.id}`, note.status ?? "active");
+    }
+  }
+  return statuses;
+}
