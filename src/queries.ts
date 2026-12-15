@@ -536,7 +536,7 @@ export function searchMemory(
          ORDER BY d.timestamp DESC
          LIMIT ?`,
       )
-      .all(...filterParams, ...terms, candidateLimit) as RawDocRow[];
+      .all(...filterParams, ...terms, candidateLimit) as unknown as RawDocRow[];
   };
 
   const runSingleQuery = (rawQuery: string): {
@@ -551,14 +551,14 @@ export function searchMemory(
         plan.strictMatch,
         ...filterParams,
         candidateLimit,
-      ) as RawDocRow[];
+      ) as unknown as RawDocRow[];
     }
     if (rows.length === 0 && plan.relaxedMatch) {
       rows = ftsStmt.all(
         plan.relaxedMatch,
         ...filterParams,
         candidateLimit,
-      ) as RawDocRow[];
+      ) as unknown as RawDocRow[];
     }
 
     if (rows.length > 0) {
@@ -1386,7 +1386,7 @@ function selectL0RecentSessions(
          ORDER BY COALESCE(ended_at, started_at) DESC
          LIMIT ?`,
       )
-      .all(totalLimit) as L0SessionRow[];
+      .all(totalLimit) as unknown as L0SessionRow[];
   }
 
   const branchRows = db
@@ -1397,7 +1397,7 @@ function selectL0RecentSessions(
        ORDER BY COALESCE(ended_at, started_at) DESC
        LIMIT 3`,
     )
-    .all(gitBranch) as L0SessionRow[];
+    .all(gitBranch) as unknown as L0SessionRow[];
 
   const result: L0SessionRow[] = [...branchRows];
   const seen = new Set(result.map((r) => r.session_id));
@@ -1412,7 +1412,7 @@ function selectL0RecentSessions(
          ORDER BY COALESCE(ended_at, started_at) DESC
          LIMIT ?`,
       )
-      .all(gitBranch, remaining) as L0SessionRow[];
+      .all(gitBranch, remaining) as unknown as L0SessionRow[];
     for (const row of otherRows) {
       if (!seen.has(row.session_id) && result.length < totalLimit) {
         seen.add(row.session_id);
@@ -1429,7 +1429,7 @@ function selectL0RecentSessions(
          ORDER BY COALESCE(ended_at, started_at) DESC
          LIMIT ?`,
       )
-      .all(totalLimit) as L0SessionRow[];
+      .all(totalLimit) as unknown as L0SessionRow[];
     for (const row of fallbackRows) {
       if (!seen.has(row.session_id) && result.length < totalLimit) {
         seen.add(row.session_id);

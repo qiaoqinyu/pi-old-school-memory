@@ -349,15 +349,15 @@ export function registerMemoryExtension(
   // No per-turn sync: every memory tool and slash command calls `ensureSynced`
   // before it reads the index, so a turn that never touches memory pays nothing.
   // `before_agent_start` only syncs when the working directory changes.
-  for (const event of [
-    "session_compact",
-    "session_tree",
-    "session_shutdown",
-  ] as const) {
-    pi.on(event, (_event, ctx) => {
-      ignoreErrors(() => ensureSynced(ctx, { refreshL0: false }));
-    });
-  }
+  const handleSessionLifecycle = (
+    _event: unknown,
+    ctx: ExtensionContext,
+  ): void => {
+    ignoreErrors(() => ensureSynced(ctx, { refreshL0: false }));
+  };
+  pi.on("session_compact", handleSessionLifecycle);
+  pi.on("session_tree", handleSessionLifecycle);
+  pi.on("session_shutdown", handleSessionLifecycle);
 
   // --- Agent tools (closed-loop retrieval + pin) ---
 

@@ -541,14 +541,14 @@ test("legacy pin cleanup prefers exact targets, consumes one source pool, and sk
     ),
   );
   sync();
-  let remaining = db
+  const remainingTargetPins = db
     .prepare(
       "SELECT milestone_id, entry_id FROM milestones WHERE milestone_id LIKE 'pin:%' AND summary = 'TARGET_PREF_TEXT'",
     )
     .all() as Array<{ milestone_id: string; entry_id: string | null }>;
-  assert.equal(remaining.length, 1);
-  assert.equal(remaining[0]!.entry_id, null);
-  assert.notEqual(remaining[0]!.milestone_id, exactPin.milestoneId);
+  assert.equal(remainingTargetPins.length, 1);
+  assert.equal(remainingTargetPins[0]!.entry_id, null);
+  assert.notEqual(remainingTargetPins[0]!.milestone_id, exactPin.milestoneId);
 
   // Session pool wins; standalone same-text pin is left untouched (one note
   // consumes at most one source pool).
@@ -575,12 +575,12 @@ test("legacy pin cleanup prefers exact targets, consumes one source pool, and sk
     ),
   );
   sync();
-  remaining = db
+  const remainingPoolPins = db
     .prepare(
       "SELECT session_id FROM milestones WHERE milestone_id LIKE 'pin:%' AND summary = 'POOL_TEXT'",
     )
     .all() as Array<{ session_id: string | null }>;
-  assert.deepEqual(remaining.map((row) => row.session_id), [null]);
+  assert.deepEqual(remainingPoolPins.map((row) => row.session_id), [null]);
 
   // A note carrying a stable pinId must not fuzzy-consume a legacy same-text pin.
   insertPinNote(db, {

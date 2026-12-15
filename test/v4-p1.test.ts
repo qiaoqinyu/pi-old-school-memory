@@ -590,7 +590,9 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
   mkdirSync(sessionDir, { recursive: true });
   const sessionFile = join(sessionDir, "2026-12-12_s-delayed.jsonl");
 
-  let pendingEntry: { customType: string; data: unknown } | null = null;
+  const pendingEntryRef: {
+    value: { customType: string; data: unknown } | null;
+  } = { value: null };
   const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }> }> }>();
   registerMemoryExtension(
     {
@@ -598,7 +600,7 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
       registerTool: (tool: { name: string }) => tools.set(tool.name, tool as never),
       registerCommand: () => {},
       appendEntry: (customType: string, data: unknown) => {
-        pendingEntry = { customType, data };
+        pendingEntryRef.value = { customType, data };
       },
       sendMessage: () => {},
       sendUserMessage: () => {},
@@ -630,7 +632,7 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
   };
   assert.equal(pinPayload.sessionId, null);
   assert.match(pinPayload.milestoneId, /^pin:standalone:/);
-  assert.ok(pendingEntry !== null);
+  assert.ok(pendingEntryRef.value !== null);
 
   const beforeFlush = JSON.parse(
     (
@@ -655,8 +657,8 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
         id: "n-flushed-1",
         parentId: "u1",
         timestamp: "2026-12-12T08:02:00Z",
-        customType: pendingEntry!.customType,
-        data: pendingEntry!.data,
+        customType: pendingEntryRef.value.customType,
+        data: pendingEntryRef.value.data,
       }),
   );
 
@@ -674,7 +676,7 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
   assert.equal(afterFlush.count, 1);
   assert.equal(afterFlush.hits[0]!.docId, "milestone:entry:s-delayed:n-flushed-1");
 
-  pendingEntry = null;
+  pendingEntryRef.value = null;
   const pinRes2 = await tools.get("memory_pin")!.execute(
     "tc-null-pin-2",
     { kind: "idea", text: "NULL_SESSION_TAIL_DEDUP single row" },
@@ -692,8 +694,8 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
       id: "n-flushed-2",
       parentId: "n-flushed-1",
       timestamp: "2026-12-12T08:03:00Z",
-      customType: pendingEntry!.customType,
-      data: pendingEntry!.data,
+      customType: pendingEntryRef.value!.customType,
+      data: pendingEntryRef.value!.data,
     }),
   );
 

@@ -354,7 +354,7 @@ function collectSessionSupersedesTargets(
   if (includeProvisionalPins) {
     for (const pin of stmts.selectProvisionalSessionPins.all(
       sessionId,
-    ) as ProvisionalPinRow[]) {
+    ) as unknown as ProvisionalPinRow[]) {
       addAffectedTarget(ctx, pin.supersedes_id);
     }
   }
@@ -445,7 +445,7 @@ function processPinIdentitiesAndReconcile(
          WHERE milestone_id LIKE 'pin:%'
          ORDER BY timestamp ASC, milestone_id ASC`,
       )
-      .all() as ProvisionalPinRow[];
+      .all() as unknown as ProvisionalPinRow[];
 
     // A provisional pin whose exact ID is carried by an L2 note is proven to be
     // the same identity; remove it in favor of the real entry milestone.
