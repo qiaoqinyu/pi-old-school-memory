@@ -276,9 +276,15 @@ test("relaxed CJK, mixed CJK+ASCII, and infix substring fallback match cleanly",
   assert.equal(mixedStrict.length, 1);
   assert.equal(mixedStrict[0]!.entryId, "u2");
 
-  const mixedRelaxed = searchMemory(db, { query: "SQLite DB 锁 不存在关键词" });
+  const mixedRelaxed = searchMemory(db, { query: "SQLite DB 锁 排查使用" });
   assert.equal(mixedRelaxed.length, 1);
   assert.equal(mixedRelaxed[0]!.entryId, "u2");
+
+  // Missing cross-script terms stay mandatory; the old OR relaxation must not match.
+  assert.equal(
+    searchMemory(db, { query: "SQLite DB 锁 不存在关键词" }).length,
+    0,
+  );
 
   const infixHits = searchMemory(db, { query: "rain_dp", scope: "tool" });
   assert.equal(infixHits.length, 1);

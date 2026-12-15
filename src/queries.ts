@@ -400,7 +400,7 @@ export function searchMemory(
             d.git_branch, d.timestamp, d.is_active_branch, d.title, d.body, d.status,
             bm25(memory_fts, 2.0, 1.0) AS raw_bm25
      FROM memory_fts
-     JOIN fts_docs d ON d.id = memory_fts.rowid
+     CROSS JOIN fts_docs d ON d.id = memory_fts.rowid
      WHERE memory_fts MATCH ? ${filterSql}
      ORDER BY raw_bm25 ASC, d.timestamp DESC
      LIMIT ?`,
@@ -408,13 +408,10 @@ export function searchMemory(
 
   const containsClause = "instr(lower(d.title || ' ' || d.body), lower(?)) > 0";
 
-  const runContains = (
-    terms: string[],
-    mode: "AND" | "OR",
-  ): RawDocRow[] => {
+  const runContains = (terms: string[]): RawDocRow[] => {
     const where = [
       ...clauses,
-      `(${terms.map(() => containsClause).join(` ${mode} `)})`,
+      `(${terms.map(() => containsClause).join(" AND ")})`,
     ];
     return db
       .prepare(
@@ -469,10 +466,7 @@ export function searchMemory(
       return { hits: [], highlightTerms: [] };
     }
 
-    rows = runContains(plan.fallbackTerms, "AND");
-    if (rows.length === 0 && plan.fallbackTerms.length > 1) {
-      rows = runContains(plan.fallbackTerms, "OR");
-    }
+    rows = runContains(plan.fallbackTerms);
 
     const lowerTerms = plan.fallbackTerms.map((t) => t.toLowerCase());
     const scored = rows.map((row) => {

@@ -81,6 +81,7 @@ export function buildFtsQueryPlans(rawQuery: string): FtsQueryPlans {
   const relaxedParts: string[] = [];
   const seenStrict = new Set<string>();
   const seenRelaxed = new Set<string>();
+  let relaxedAny = false;
 
   const pushStrict = (expr: string): void => {
     if (!seenStrict.has(expr)) {
@@ -110,9 +111,27 @@ export function buildFtsQueryPlans(rawQuery: string): FtsQueryPlans {
           pushRelaxed(expr);
         } else {
           const bigrams = cjkBigrams(chars);
-          pushStrict(escapeFtsPhrase(bigrams.join(" ")));
-          for (const bg of bigrams) {
-            pushRelaxed(escapeFtsPhrase(bg));
+          const strictExpr = escapeFtsPhrase(bigrams.join(" "));
+          pushStrict(strictExpr);
+          if (chars.length >= 4) {
+            const uniqueBigrams = Array.from(new Set(bigrams));
+            if (uniqueBigrams.length >= 2) {
+              const splitAt = Math.ceil(uniqueBigrams.length / 2);
+              const front = uniqueBigrams
+                .slice(0, splitAt)
+                .map(escapeFtsPhrase)
+                .join(" OR ");
+              const back = uniqueBigrams
+                .slice(splitAt)
+                .map(escapeFtsPhrase)
+                .join(" OR ");
+              pushRelaxed(`(${front}) AND (${back})`);
+              relaxedAny = true;
+            } else {
+              pushRelaxed(strictExpr);
+            }
+          } else {
+            pushRelaxed(strictExpr);
           }
         }
       } else if (nonCjkSeg) {
@@ -128,8 +147,8 @@ export function buildFtsQueryPlans(rawQuery: string): FtsQueryPlans {
 
   const strictMatch = strictParts.length > 0 ? strictParts.join(" ") : null;
   let relaxedMatch: string | null = null;
-  if (relaxedParts.length > 1) {
-    const candidate = relaxedParts.join(" OR ");
+  if (relaxedAny && relaxedParts.length > 0) {
+    const candidate = relaxedParts.join(" AND ");
     if (candidate !== strictMatch) {
       relaxedMatch = candidate;
     }
