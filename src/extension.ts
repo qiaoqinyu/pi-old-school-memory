@@ -1,3 +1,5 @@
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type {
   ExtensionAPI,
@@ -92,21 +94,92 @@ function buildRetroPrompt(topic: string, location: ProjectLocation): string {
   ].join("\n");
 }
 
+function worktreesDirStamp(gitCommonDir: string | null): string {
+  if (!gitCommonDir) return "none";
+  try {
+    const st = statSync(join(gitCommonDir, "worktrees"));
+    return `dir:${st.mtimeMs}:${st.size}:${st.ino}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function normalizeCurrentBranch(raw: string | null): string | null {
+  if (!raw) return null;
+  return raw.startsWith("detached@") ? null : raw;
+}
+
 export function registerMemoryExtension(
   pi: ExtensionAPI,
   options: MemoryExtensionOptions = {},
 ): void {
   let state: SessionState | null = null;
+  let cachedWorktreeStamp: { cwd: string; stamp: string } | null = null;
 
   const resolveLocation = (cwd: string, force = false): ProjectLocation => {
     // Reuse the cached location, but re-check what can change mid-session: a plain
     // directory may have been `git init`ed (one failing git call to find out), and
-    // a repository may have switched branches (one git call).
+    // a repository may have added/removed worktrees or switched branches.
     const cached =
       state && state.cwd === cwd && !force ? state.location : null;
-    if (!cached) return resolveProjectLocation(cwd);
-    if (!cached.isGitRepo) return resolveProjectLocation(cwd);
-    return { ...cached, gitBranch: readCurrentBranch(cwd) ?? cached.gitBranch };
+    if (!cached) {
+      const location = resolveProjectLocation(cwd);
+      cachedWorktreeStamp = {
+        cwd,
+        stamp: worktreesDirStamp(location.gitCommonDir),
+      };
+      return location;
+    }
+    if (!cached.isGitRepo) {
+      const location = resolveProjectLocation(cwd);
+      cachedWorktreeStamp = {
+        cwd,
+        stamp: worktreesDirStamp(location.gitCommonDir),
+      };
+      return location;
+    }
+
+    const stamp = worktreesDirStamp(cached.gitCommonDir);
+    if (
+      force ||
+      !cachedWorktreeStamp ||
+      cachedWorktreeStamp.cwd !== cwd ||
+      cachedWorktreeStamp.stamp !== stamp
+    ) {
+      const location = resolveProjectLocation(cwd);
+      cachedWorktreeStamp = {
+        cwd,
+        stamp: worktreesDirStamp(location.gitCommonDir),
+      };
+      return location;
+    }
+
+    // Worktree membership is stable; refresh each known worktree's HEAD so
+    // branch switches and explicit detached HEADs are visible without restart.
+    const nextBranches = new Map(cached.worktreeBranches);
+    let branchesChanged = false;
+    for (const wtPath of nextBranches.keys()) {
+      const fresh = normalizeCurrentBranch(readCurrentBranch(wtPath));
+      if (fresh !== nextBranches.get(wtPath)) {
+        nextBranches.set(wtPath, fresh);
+        branchesChanged = true;
+      }
+    }
+    const freshCurrent = normalizeCurrentBranch(readCurrentBranch(cwd));
+    const currentRoot = cached.gitTopLevel ?? cached.cwd;
+    if (
+      nextBranches.has(currentRoot) &&
+      nextBranches.get(currentRoot) !== freshCurrent
+    ) {
+      nextBranches.set(currentRoot, freshCurrent);
+      branchesChanged = true;
+    }
+    // Explicit null (detached/unborn) must not fall back to a stale cached branch.
+    return {
+      ...cached,
+      gitBranch: freshCurrent,
+      ...(branchesChanged ? { worktreeBranches: nextBranches } : {}),
+    };
   };
 
   const withSyncedDb = <T>(

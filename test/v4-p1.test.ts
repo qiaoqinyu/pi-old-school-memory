@@ -424,8 +424,10 @@ test("readHeadSha and computeNoteStaleness track commit_sha and report code drif
     "agy",
     "--files",
     "./src/engine.ts",
-  ) as { milestoneId: string; commitSha: string };
+  ) as { milestoneId: string; commitSha: string; timestamp: string };
   assert.equal(pinned.commitSha, sha1);
+  const afterPin = (hours: number) =>
+    new Date(Date.parse(pinned.timestamp) + hours * 3_600_000).toISOString();
 
   writeFileSync(join(cwd, "README.md"), "updated docs\n");
   git(["add", "README.md"]);
@@ -442,15 +444,15 @@ test("readHeadSha and computeNoteStaleness track commit_sha and report code drif
   writeFileSync(join(cwd, "src", "engine.ts"), "export const mode = 'v2';\n");
   git(["add", "src/engine.ts"]);
   git(["commit", "-q", "-m", "engine v2"], {
-    GIT_AUTHOR_DATE: "2026-12-10T12:00:00Z",
-    GIT_COMMITTER_DATE: "2026-12-10T12:00:00Z",
+    GIT_AUTHOR_DATE: afterPin(1),
+    GIT_COMMITTER_DATE: afterPin(1),
   });
 
   writeFileSync(join(cwd, "src", "engine.ts"), "export const mode = 'v3';\n");
   git(["add", "src/engine.ts"]);
   git(["commit", "-q", "-m", "engine v3"], {
-    GIT_AUTHOR_DATE: "2026-12-10T13:00:00Z",
-    GIT_COMMITTER_DATE: "2026-12-10T13:00:00Z",
+    GIT_AUTHOR_DATE: afterPin(2),
+    GIT_COMMITTER_DATE: afterPin(2),
   });
   const sha3 = git(["rev-parse", "HEAD"]);
 

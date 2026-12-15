@@ -48,6 +48,11 @@ export interface ProjectLocation {
   gitBranch: string | null;
   dbPath: string;
   worktreeCwds: string[];
+  /**
+   * Normalized worktree root path -> branch name, or explicit null for a
+   * detached/bare worktree. Missing keys mean branch state is unknown.
+   */
+  worktreeBranches: Map<string, string | null>;
 }
 
 export interface ParsedSessionEntry {

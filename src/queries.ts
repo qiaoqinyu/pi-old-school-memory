@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   openReadOnlyMemoryDb,
@@ -132,77 +133,142 @@ export interface NoteStaleness {
 }
 
 function normalizeRelPath(filePath: string): string {
-  return filePath.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  const slashed = filePath.trim().replace(/\\/g, "/");
+  const normalized = posix.normalize(slashed).replace(/^(?:\.\/)+/, "");
+  return normalized === "." ? "" : normalized;
+}
+
+function normalizeTimestamp(value: string): string {
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? value : new Date(ms).toISOString();
+}
+
+function pathWithin(child: string, parent: string): boolean {
+  if (parent === "/") return child.startsWith("/") && child.length > 1;
+  return child.startsWith(`${parent}/`);
+}
+
+function knownWorktreeRoots(db: DatabaseSync): string[] {
+  const rows = db
+    .prepare("SELECT cwd FROM worktrees")
+    .all() as Array<{ cwd: string }>;
+  const normalized = new Set<string>();
+  for (const row of rows) {
+    const slashed = row.cwd.trim().replace(/\\/g, "/");
+    if (!slashed) continue;
+    const root = posix.normalize(slashed).replace(/\/+$/, "") || "/";
+    normalized.add(root);
+  }
+  const roots = Array.from(normalized);
+  // A sync launched from a nested subdirectory can register that cwd as a
+  // worktree entry. It is not a repository root when a parent root is known.
+  return roots.filter(
+    (root) => !roots.some((other) => other !== root && pathWithin(root, other)),
+  );
+}
+
+function normalizeNoteFile(filePath: string, roots: string[]): string {
+  const trimmed = filePath.trim().replace(/\\/g, "/");
+  if (!trimmed) return "";
+  if (trimmed.startsWith("/")) {
+    const absolute = posix.normalize(trimmed).replace(/\/+$/, "") || "/";
+    let bestRoot: string | null = null;
+    for (const root of roots) {
+      if (absolute === root || pathWithin(absolute, root)) {
+        if (!bestRoot || root.length > bestRoot.length) bestRoot = root;
+      }
+    }
+    if (!bestRoot) return absolute;
+    const relative = absolute.slice(bestRoot.length).replace(/^\/+/, "");
+    return relative;
+  }
+  return normalizeRelPath(trimmed);
 }
 
 export function computeNoteStaleness(
   db: DatabaseSync,
   note: { timestamp: string; commitSha: string | null; files: string[] },
 ): NoteStaleness | null {
+  const roots = knownWorktreeRoots(db);
   const normalizedNoteFiles = new Set(
-    note.files.map(normalizeRelPath).filter((f) => f.length > 0),
+    note.files
+      .map((file) => normalizeNoteFile(file, roots))
+      .filter((file) => file.length > 0),
   );
   if (normalizedNoteFiles.size === 0) return null;
 
-  let refTimestamp = note.timestamp;
+  const noteTs = normalizeTimestamp(note.timestamp);
+  let refTimestamp = noteTs;
   if (note.commitSha) {
     const commitRow = db
       .prepare("SELECT timestamp FROM git_commits WHERE sha = ?")
       .get(note.commitSha) as { timestamp: string } | undefined;
     if (commitRow?.timestamp) {
-      refTimestamp = commitRow.timestamp;
+      const anchorTs = normalizeTimestamp(commitRow.timestamp);
+      refTimestamp = anchorTs > noteTs ? anchorTs : noteTs;
     }
   }
+  const refMs = Date.parse(refTimestamp);
 
-  const commitRows = note.commitSha
-    ? (db
-        .prepare(
-          `SELECT sha, files_json FROM git_commits
-           WHERE timestamp > ? AND sha != ?
-           ORDER BY timestamp DESC`,
-        )
-        .all(refTimestamp, note.commitSha) as Array<{
-        sha: string;
-        files_json: string;
-      }>)
-    : (db
-        .prepare(
-          `SELECT sha, files_json FROM git_commits
-           WHERE timestamp > ?
-           ORDER BY timestamp DESC`,
-        )
-        .all(refTimestamp) as Array<{
-        sha: string;
-        files_json: string;
-      }>);
+  const commitRows = db
+    .prepare(
+      `SELECT sha, files_json, timestamp FROM git_commits
+       WHERE (? IS NULL OR sha != ?)
+       ORDER BY timestamp DESC`,
+    )
+    .all(note.commitSha, note.commitSha) as Array<{
+    sha: string;
+    files_json: string;
+    timestamp: string;
+  }>;
 
-  let commitsSince = 0;
-  const changedFilesSet = new Set<string>();
-  let latestCommitSha: string | null = null;
-
+  const matchedCommits: Array<{ sha: string; order: string; timeMs: number }> = [];
   for (const row of commitRows) {
+    if (note.commitSha && row.sha === note.commitSha) continue;
+    const rowTs = normalizeTimestamp(row.timestamp);
+    const rowMs = Date.parse(rowTs);
+    const newer =
+      !Number.isNaN(refMs) && !Number.isNaN(rowMs)
+        ? rowMs > refMs
+        : rowTs > refTimestamp;
+    if (!newer) continue;
+
     const commitFiles = parseStringArray(row.files_json);
-    let matched = false;
     for (const file of commitFiles) {
       const norm = normalizeRelPath(file);
       if (normalizedNoteFiles.has(norm)) {
-        matched = true;
-        changedFilesSet.add(norm);
-      }
-    }
-    if (matched) {
-      commitsSince++;
-      if (latestCommitSha === null) {
-        latestCommitSha = row.sha;
+        matchedCommits.push({
+          sha: row.sha,
+          order: rowTs,
+          timeMs: Number.isNaN(rowMs) ? Number.NEGATIVE_INFINITY : rowMs,
+        });
+        break;
       }
     }
   }
 
-  if (commitsSince === 0) return null;
+  if (matchedCommits.length === 0) return null;
+  // Post-note commits on any branch remain an intentional repo-wide hint, even
+  // when they happened on a different worktree or branch.
+  matchedCommits.sort(
+    (a, b) => b.timeMs - a.timeMs || b.order.localeCompare(a.order),
+  );
+
+  const changedFilesSet = new Set<string>();
+  const commitBySha = new Map(
+    commitRows.map((row) => [row.sha, row.files_json]),
+  );
+  for (const match of matchedCommits) {
+    for (const file of parseStringArray(commitBySha.get(match.sha) ?? "[]")) {
+      const norm = normalizeRelPath(file);
+      if (normalizedNoteFiles.has(norm)) changedFilesSet.add(norm);
+    }
+  }
+
   return {
-    commitsSince,
+    commitsSince: matchedCommits.length,
     changedFiles: Array.from(changedFilesSet),
-    latestCommitSha,
+    latestCommitSha: matchedCommits[0]!.sha,
   };
 }
 

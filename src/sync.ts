@@ -1135,23 +1135,43 @@ function syncProjectMemoryOnDb(
     });
   }
 
+  const branchForCwd = (
+    cwd: string,
+  ): { branch: string | null; branchKnown: boolean } => {
+    if (cwd === location.cwd) {
+      return { branch: location.gitBranch, branchKnown: true };
+    }
+    if (location.worktreeBranches.has(cwd)) {
+      return {
+        branch: location.worktreeBranches.get(cwd) ?? null,
+        branchKnown: true,
+      };
+    }
+    if (location.gitTopLevel && cwd === location.gitTopLevel) {
+      return { branch: location.gitBranch, branchKnown: true };
+    }
+    return { branch: null, branchKnown: false };
+  };
+
   const desiredWorktrees = new Map<
     string,
-    { sessionDir: string; branch: string | null }
+    { sessionDir: string; branch: string | null; branchKnown: boolean }
   >();
   for (const wtCwd of location.worktreeCwds) {
     const resolved = resolve(wtCwd);
     desiredWorktrees.set(resolved, {
       sessionDir: getPiSessionDir(wtCwd, options.agentDir),
-      branch: resolved === location.cwd ? location.gitBranch : null,
+      ...branchForCwd(resolved),
     });
   }
   if (options.extraSessionDirs) {
     for (const extra of options.extraSessionDirs) {
       const resolved = resolve(extra.cwd);
+      const known = desiredWorktrees.get(resolved) ?? branchForCwd(resolved);
       desiredWorktrees.set(resolved, {
         sessionDir: resolve(extra.sessionDir),
-        branch: resolved === location.cwd ? location.gitBranch : null,
+        branch: known.branch,
+        branchKnown: known.branchKnown,
       });
     }
   }
@@ -1164,9 +1184,15 @@ function syncProjectMemoryOnDb(
   for (const [cwd, desired] of desiredWorktrees) {
     const current = existingWorktrees.get(cwd);
     const branchChanged =
-      desired.branch !== null && desired.branch !== current?.lastBranch;
+      desired.branchKnown && desired.branch !== (current?.lastBranch ?? null);
     if (!current || current.sessionDir !== desired.sessionDir || branchChanged) {
-      worktreesToUpsert.push({ cwd, ...desired });
+      worktreesToUpsert.push({
+        cwd,
+        sessionDir: desired.sessionDir,
+        branch: desired.branchKnown
+          ? desired.branch
+          : (current?.lastBranch ?? null),
+      });
     }
   }
 

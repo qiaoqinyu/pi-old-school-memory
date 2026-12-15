@@ -19,6 +19,66 @@ function runGit(cwd: string, args: string[], timeoutMs = 5000): string | null {
   }
 }
 
+interface ParsedWorktreePorcelain {
+  paths: string[];
+  branches: Map<string, string | null>;
+}
+
+function parseWorktreePorcelainBlocks(records: string[]): ParsedWorktreePorcelain {
+  const paths: string[] = [];
+  const branches = new Map<string, string | null>();
+
+  let currentPath: string | null = null;
+  let currentBranch: string | null = null;
+  let explicitNull = false;
+
+  const flush = (): void => {
+    if (currentPath === null) return;
+    const normalized = resolve(currentPath);
+    paths.push(normalized);
+    if (currentBranch !== null) {
+      branches.set(normalized, currentBranch);
+    } else if (explicitNull) {
+      branches.set(normalized, null);
+    }
+    currentPath = null;
+    currentBranch = null;
+    explicitNull = false;
+  };
+
+  for (const record of records) {
+    if (record === "") {
+      flush();
+      continue;
+    }
+    if (record.startsWith("worktree ")) {
+      flush();
+      // With -z the path is not C-quoted; keep spaces and special characters.
+      currentPath = record.slice("worktree ".length);
+      currentBranch = null;
+      explicitNull = false;
+    } else if (record.startsWith("branch ")) {
+      const ref = record.slice("branch ".length);
+      currentBranch = ref.startsWith("refs/heads/")
+        ? ref.slice("refs/heads/".length)
+        : ref;
+    } else if (record === "detached" || record === "bare") {
+      currentBranch = null;
+      explicitNull = true;
+    }
+  }
+  flush();
+  return { paths, branches };
+}
+
+function parseWorktreePorcelain(output: string): ParsedWorktreePorcelain {
+  if (output.includes("\u0000")) {
+    return parseWorktreePorcelainBlocks(output.split("\u0000"));
+  }
+  // Fallback for an older Git without `worktree list -z`.
+  return parseWorktreePorcelainBlocks(output.split(/\r?\n/));
+}
+
 export function resolveProjectLocation(cwd: string): ProjectLocation {
   const resolvedCwd = resolve(cwd);
   const commonDirRaw = runGit(resolvedCwd, ["rev-parse", "--git-common-dir"]);
@@ -32,6 +92,7 @@ export function resolveProjectLocation(cwd: string): ProjectLocation {
       gitBranch: null,
       dbPath: resolveDbPath(resolvedCwd, null),
       worktreeCwds: [resolvedCwd],
+      worktreeBranches: new Map(),
     };
   }
 
@@ -39,34 +100,45 @@ export function resolveProjectLocation(cwd: string): ProjectLocation {
   const topLevelRaw = runGit(resolvedCwd, ["rev-parse", "--show-toplevel"]);
   const gitTopLevel = topLevelRaw ? resolve(resolvedCwd, topLevelRaw.trim()) : null;
 
-  const branch = readCurrentBranch(resolvedCwd);
-
   const worktreeSet = new Set<string>();
   worktreeSet.add(resolvedCwd);
   if (gitTopLevel) {
     worktreeSet.add(gitTopLevel);
   }
 
-  const porcelain = runGit(resolvedCwd, ["worktree", "list", "--porcelain"]);
-  if (porcelain) {
-    for (const line of porcelain.split(/\r?\n/)) {
-      if (line.startsWith("worktree ")) {
-        const wtPath = line.slice("worktree ".length).trim();
-        if (wtPath) {
-          worktreeSet.add(resolve(wtPath));
-        }
-      }
-    }
+  const porcelainZ = runGit(resolvedCwd, [
+    "worktree",
+    "list",
+    "--porcelain",
+    "-z",
+  ]);
+  const porcelain =
+    porcelainZ ??
+    runGit(resolvedCwd, ["worktree", "list", "--porcelain"]);
+  const parsed = porcelain
+    ? parseWorktreePorcelain(porcelain)
+    : { paths: [], branches: new Map<string, string | null>() };
+  for (const wtPath of parsed.paths) {
+    worktreeSet.add(wtPath);
   }
+
+  const currentRoot = gitTopLevel ?? resolvedCwd;
+  const currentBranch = parsed.branches.has(currentRoot)
+    ? (parsed.branches.get(currentRoot) ?? null)
+    : (() => {
+        const raw = readCurrentBranch(resolvedCwd);
+        return raw && !raw.startsWith("detached@") ? raw : null;
+      })();
 
   return {
     cwd: resolvedCwd,
     isGitRepo: true,
     gitCommonDir,
     gitTopLevel,
-    gitBranch: branch,
+    gitBranch: currentBranch,
     dbPath: resolveDbPath(resolvedCwd, gitCommonDir),
     worktreeCwds: Array.from(worktreeSet),
+    worktreeBranches: parsed.branches,
   };
 }
 
@@ -226,17 +298,30 @@ export function readGitCommits(cwd: string, maxCommits = 1000): GitCommitRecord[
     "%b",
   ].join(FIELD_SEP);
 
-  const output = runGit(
+  const baseLogArgs = [
+    "log",
+    "--all",
+    `--max-count=${Math.max(1, maxCommits)}`,
+    "--name-only",
+    `--format=${RECORD_SEP}${format}${FIELD_SEP}`,
+  ];
+  let output = runGit(
     cwd,
     [
       "log",
       "--all",
+      "--diff-merges=first-parent",
       `--max-count=${Math.max(1, maxCommits)}`,
       "--name-only",
       `--format=${RECORD_SEP}${format}${FIELD_SEP}`,
     ],
     10000,
   );
+  if (output === null) {
+    // Older Git may not understand --diff-merges=first-parent. Retry without
+    // caching the failure; commits still keep --all traversal and unique SHAs.
+    output = runGit(cwd, baseLogArgs, 10000);
+  }
 
   if (!output) {
     return [];

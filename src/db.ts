@@ -317,7 +317,7 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
        VALUES (?, ?, ?, ?)
        ON CONFLICT(cwd) DO UPDATE SET
          session_dir = excluded.session_dir,
-         last_branch = COALESCE(excluded.last_branch, worktrees.last_branch),
+         last_branch = excluded.last_branch,
          last_seen_at = excluded.last_seen_at`,
     ),
     upsertSession: db.prepare(
