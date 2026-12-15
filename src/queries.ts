@@ -135,11 +135,6 @@ function normalizeRelPath(filePath: string): string {
   return filePath.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
 }
 
-/**
- * Zero-LLM code-drift detection: checks indexed `git_commits` after the note's
- * anchor commit (or timestamp if no commit SHA is stored/indexed) to see if any
- * files cited by the note were modified.
- */
 export function computeNoteStaleness(
   db: DatabaseSync,
   note: { timestamp: string; commitSha: string | null; files: string[] },
@@ -534,7 +529,6 @@ export function searchMemory(
     );
   }
 
-  // Deduplicate by (session_id, entry_id) across entry scopes when scope === 'all'
   const selected: ScoredDoc[] = [];
   const seenEntryKeys = new Set<string>();
   for (const cand of ranked) {
@@ -1063,7 +1057,6 @@ export function runReadOnlySql(
     const stmt = roDb.prepare(cleaned);
     const rows: Array<Record<string, unknown>> = [];
     let truncated = false;
-    // Iterate rather than materialise so broad SELECTs stop at max_rows.
     for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {
       if (rows.length === limit) {
         truncated = true;
@@ -1315,8 +1308,6 @@ function selectL0RecentSessions(
     }
   }
 
-  // If fewer than 2 sessions exist on other branches, fill any leftover slots
-  // from overall recent sessions so single-branch projects still show up to 5.
   if (result.length < totalLimit) {
     const fallbackRows = db
       .prepare(

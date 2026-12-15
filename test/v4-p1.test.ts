@@ -143,7 +143,6 @@ test("in-place v3 -> v4 schema migration preserves sessions, entries, milestones
   const ver = db.prepare("PRAGMA user_version").get() as { user_version: number };
   assert.equal(ver.user_version, 4);
 
-  // Every v3 row must survive intact with default v4 columns populated.
   assert.equal(
     (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id = 's-keep'").get() as { n: number }).n,
     1,
@@ -232,7 +231,6 @@ test("memory_pin and pi-memory pin supersession reconciles across sync and force
     },
   };
 
-  // Pin initial decision via extension tool
   const firstRes = await tools.get("memory_pin")!.execute(
     "tc-1",
     {
@@ -253,7 +251,6 @@ test("memory_pin and pi-memory pin supersession reconciles across sync and force
   assert.equal(firstPin.status, "active");
   assert.equal(firstPin.commitSha, readHeadSha(cwd));
 
-  // Pin superseding decision via extension tool
   const secondRes = await tools.get("memory_pin")!.execute(
     "tc-2",
     {
@@ -273,7 +270,6 @@ test("memory_pin and pi-memory pin supersession reconciles across sync and force
   assert.equal(secondPin.milestoneId, "entry:s-life:note-2");
   assert.equal(secondPin.supersedes, firstPin.milestoneId);
 
-  // Also test CLI pin superseding and --status resolved
   const cliOld = cliJson(
     "pin",
     "decision",
@@ -302,7 +298,6 @@ test("memory_pin and pi-memory pin supersession reconciles across sync and force
     "resolved",
   );
 
-  // Active decision must outrank superseded decision in default search
   const extSearchRes = await tools.get("memory_search")!.execute(
     "tc-3",
     { query: "CACHE_STRATEGY", scope: "note" },
@@ -327,7 +322,6 @@ test("memory_pin and pi-memory pin supersession reconciles across sync and force
   assert.equal(extHits[oldIdx]!.status, "superseded");
   assert.ok(extHits[activeIdx]!.score > extHits[oldIdx]!.score);
 
-  // active_notes_only via extension tool filters out superseded notes
   const activeOnlyExt = JSON.parse(
     (
       await tools.get("memory_search")!.execute(
@@ -346,7 +340,6 @@ test("memory_pin and pi-memory pin supersession reconciles across sync and force
     ),
   );
 
-  // --active-notes-only via CLI filters out superseded and resolved notes
   const cliAll = cliJson("search", "CACHE_STRATEGY_CLI", "--scope", "note") as Array<{
     docId: string;
     status?: string;
@@ -365,7 +358,6 @@ test("memory_pin and pi-memory pin supersession reconciles across sync and force
   assert.equal(cliActiveOnly[0]!.docId, `milestone:${cliNew.milestoneId}`);
   assert.equal(cliActiveOnly[0]!.status, "active");
 
-  // Forced rebuild preserves supersession state across both session notes and CLI notes
   const { location } = syncProjectMemory({ cwd, agentDir, force: true });
   const db = openMemoryDb(location.dbPath);
   t.after(() => db.close());
@@ -392,7 +384,6 @@ test("memory_pin and pi-memory pin supersession reconciles across sync and force
     "reconcileSupersessions must be a no-op once rows are already reconciled",
   );
 
-  // Non-note hits do not carry status or staleness keys
   const dialogueHits = searchMemory(db, { query: "compare cache backends", scope: "dialogue" });
   assert.equal(dialogueHits.length, 1);
   assert.equal("status" in dialogueHits[0]!, false);
@@ -402,11 +393,9 @@ test("memory_pin and pi-memory pin supersession reconciles across sync and force
 test("readHeadSha and computeNoteStaleness track commit_sha and report code drift on cited files", (t) => {
   const { root, cwd, git, cliJson } = makeSandbox(t, "pi-mem-v4-stale-");
 
-  // Non-git directory returns null
   assert.equal(readHeadSha(cwd), null);
 
   git(["init", "-q", "-b", "main"]);
-  // Unborn branch returns null
   assert.equal(readHeadSha(cwd), null);
 
   mkdirSync(join(cwd, "src"), { recursive: true });
@@ -420,7 +409,6 @@ test("readHeadSha and computeNoteStaleness track commit_sha and report code drif
   const sha1 = git(["rev-parse", "HEAD"]);
   assert.equal(readHeadSha(cwd), sha1);
 
-  // Verify readHeadSha works with packed-refs and linked worktrees too
   git(["pack-refs", "--all"]);
   assert.equal(readHeadSha(cwd), sha1);
 
@@ -428,7 +416,6 @@ test("readHeadSha and computeNoteStaleness track commit_sha and report code drif
   git(["worktree", "add", "-q", "-b", "exp/wt", wtDir]);
   assert.equal(readHeadSha(wtDir), sha1);
 
-  // Pin a note citing ./src/engine.ts (leading ./ tests path normalization)
   const pinned = cliJson(
     "pin",
     "decision",
@@ -440,7 +427,6 @@ test("readHeadSha and computeNoteStaleness track commit_sha and report code drif
   ) as { milestoneId: string; commitSha: string };
   assert.equal(pinned.commitSha, sha1);
 
-  // Unrelated file change must NOT mark note stale
   writeFileSync(join(cwd, "README.md"), "updated docs\n");
   git(["add", "README.md"]);
   git(["commit", "-q", "-m", "docs update"], {
@@ -453,7 +439,6 @@ test("readHeadSha and computeNoteStaleness track commit_sha and report code drif
   assert.equal(freshHits.length, 1);
   assert.equal(freshHits[0]!.staleness, null);
 
-  // Two later commits modifying src/engine.ts -> commitsSince === 2, latestCommitSha === sha3
   writeFileSync(join(cwd, "src", "engine.ts"), "export const mode = 'v2';\n");
   git(["add", "src/engine.ts"]);
   git(["commit", "-q", "-m", "engine v2"], {
@@ -485,7 +470,6 @@ test("readHeadSha and computeNoteStaleness track commit_sha and report code drif
     latestCommitSha: sha3,
   });
 
-  // Also test computeNoteStaleness directly for empty files -> null
   const location = resolveProjectLocation(cwd);
   const db = openMemoryDb(location.dbPath);
   t.after(() => db.close());
@@ -521,7 +505,6 @@ test("branch- and status-aware L0 prompt context prioritizes current branch sess
   const db = openMemoryDb(location.dbPath);
   t.after(() => db.close());
 
-  // Seed 5 newer sessions on `other` branch and 3 older sessions on `feat/current`
   const insertSess = db.prepare(
     `INSERT INTO sessions (
       session_id, cwd, file_path, git_branch, session_name, started_at, ended_at,
@@ -551,7 +534,6 @@ test("branch- and status-aware L0 prompt context prioritizes current branch sess
     );
   }
 
-  // Seed notes: 1 superseded decision, 1 resolved deadend, 2 active decisions (1 stale), 1 active deadend, 4 newer active ideas
   const insertMs = db.prepare(
     `INSERT INTO milestones (
       milestone_id, kind, timestamp, session_id, entry_id, git_branch, commit_sha,
@@ -577,7 +559,6 @@ test("branch- and status-aware L0 prompt context prioritizes current branch sess
 
   const l0 = buildL0PromptContext(db, location);
 
-  // Branch-aware sessions: all 3 current-branch sessions + 2 most recent from other branch = 5 total
   assert.match(l0, /curr-sess-3/);
   assert.match(l0, /curr-sess-2/);
   assert.match(l0, /curr-sess-1/);
@@ -585,7 +566,6 @@ test("branch- and status-aware L0 prompt context prioritizes current branch sess
   assert.match(l0, /other-sess-4/);
   assert.doesNotMatch(l0, /other-sess-3/);
 
-  // Status- and kind-aware notes: excludes superseded/resolved; prioritizes decision & deadend before newer ideas; caps at 6
   assert.doesNotMatch(l0, /OLD_SUPERSEDED/);
   assert.doesNotMatch(l0, /OLD_RESOLVED/);
   assert.match(l0, /ms-dec-stale/);
@@ -593,13 +573,11 @@ test("branch- and status-aware L0 prompt context prioritizes current branch sess
   assert.match(l0, /STALE_DECISION \[stale: 1 commit\(s\) modified core\.ts\]/);
   assert.match(l0, /IDEA_5/);
   assert.match(l0, /IDEA_2/);
-  assert.doesNotMatch(l0, /IDEA_1/); // 7th note cut off by LIMIT 6
+  assert.doesNotMatch(l0, /IDEA_1/);
 
-  // Decision & deadend appear before newer ideas
   assert.ok(l0.indexOf("STALE_DECISION") < l0.indexOf("IDEA_5"));
   assert.ok(l0.indexOf("ACTIVE_DEADEND") < l0.indexOf("IDEA_5"));
 
-  // Concise guidance line present
   assert.match(l0, /supersedes/);
   assert.match(l0, /stale note/);
 });
@@ -618,7 +596,6 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
       registerTool: (tool: { name: string }) => tools.set(tool.name, tool as never),
       registerCommand: () => {},
       appendEntry: (customType: string, data: unknown) => {
-        // Simulate uninitialized session not yet flushed to disk
         pendingEntry = { customType, data };
       },
       sendMessage: () => {},
@@ -638,7 +615,6 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
     },
   };
 
-  // Pin while sessionId is null -> creates pin:standalone:... fallback row
   const pinRes = await tools.get("memory_pin")!.execute(
     "tc-null-pin",
     { kind: "decision", text: "NULL_SESSION_DEDUP_NOTE keep single row" },
@@ -654,7 +630,6 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
   assert.match(pinPayload.milestoneId, /^pin:standalone:/);
   assert.ok(pendingEntry !== null);
 
-  // Immediately searchable via standalone fallback
   const beforeFlush = JSON.parse(
     (
       await tools.get("memory_search")!.execute(
@@ -669,7 +644,6 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
   assert.equal(beforeFlush.count, 1);
   assert.equal(beforeFlush.hits[0]!.docId, `milestone:${pinPayload.milestoneId}`);
 
-  // Now Pi flushes the new session JSONL (full session sync path)
   writeFileSync(
     sessionFile,
     line({ type: "session", id: "s-delayed", timestamp: "2026-12-12T08:00:00Z", cwd }) +
@@ -684,7 +658,6 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
       }),
   );
 
-  // Search triggers sync; standalone fallback must be gone and replaced by the real entry milestone
   const afterFlush = JSON.parse(
     (
       await tools.get("memory_search")!.execute(
@@ -699,7 +672,6 @@ test("pinNote with sessionId === null fallback is deduplicated once the session 
   assert.equal(afterFlush.count, 1);
   assert.equal(afterFlush.hits[0]!.docId, "milestone:entry:s-delayed:n-flushed-1");
 
-  // Also test the tail sync path with another null-session pin
   pendingEntry = null;
   const pinRes2 = await tools.get("memory_pin")!.execute(
     "tc-null-pin-2",
@@ -742,7 +714,6 @@ test("runReadOnlySql rejects unbounded WITH RECURSIVE while allowing bounded WIT
   const { cwd, agentDir } = makeSandbox(t, "pi-mem-v4-sql-");
   const { location } = syncProjectMemory({ cwd, agentDir, syncGit: false });
 
-  // Unbounded recursive CTE: no WHERE, no LIMIT
   assert.throws(
     () =>
       runReadOnlySql(
@@ -752,7 +723,6 @@ test("runReadOnlySql rejects unbounded WITH RECURSIVE while allowing bounded WIT
     /bounded recursion/i,
   );
 
-  // WHERE/LIMIT only inside string literals or comments must still be rejected
   assert.throws(
     () =>
       runReadOnlySql(
@@ -770,7 +740,6 @@ test("runReadOnlySql rejects unbounded WITH RECURSIVE while allowing bounded WIT
     /bounded recursion/i,
   );
 
-  // Bounded with WHERE -> allowed
   const withWhere = runReadOnlySql(
     location.dbPath,
     "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 4) SELECT x FROM cnt",
@@ -780,7 +749,6 @@ test("runReadOnlySql rejects unbounded WITH RECURSIVE while allowing bounded WIT
     [1, 2, 3, 4],
   );
 
-  // Bounded with LIMIT -> allowed
   const withLimit = runReadOnlySql(
     location.dbPath,
     "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT x FROM cnt LIMIT 3",
@@ -790,7 +758,6 @@ test("runReadOnlySql rejects unbounded WITH RECURSIVE while allowing bounded WIT
     [1, 2, 3],
   );
 
-  // Literal containing WITH RECURSIVE in non-recursive SELECT -> allowed
   const literal = runReadOnlySql(
     location.dbPath,
     "SELECT 'WITH RECURSIVE' AS label",

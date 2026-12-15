@@ -90,7 +90,6 @@ export function readRawLineAtOffset(
       try {
         closeSync(fd);
       } catch {
-        // Ignore close errors
       }
     }
   }
@@ -222,12 +221,6 @@ export interface EntryGraphNode {
   entryType: string;
 }
 
-/**
- * Computes active-branch membership and branch count from an ordered entry list.
- * A trailing metadata record (`session_info`, `label`, or `custom`) with
- * `parentId === null` or an unknown parent is ignored as an active-leaf
- * candidate so it cannot mark the entire conversation abandoned.
- */
 export function computeActiveBranchState(nodes: ReadonlyArray<EntryGraphNode>): {
   activeLeafId: string | null;
   activeBranchIds: Set<string>;
@@ -242,13 +235,14 @@ export function computeActiveBranchState(nodes: ReadonlyArray<EntryGraphNode>): 
     }
   }
 
+  const isLinkedOrTreeNode = (node: EntryGraphNode): boolean =>
+    TREE_ENTRY_TYPES.has(node.entryType) ||
+    (node.parentId !== null && idToParent.has(node.parentId));
+
   let activeLeafId: string | null = null;
   for (let i = nodes.length - 1; i >= 0; i--) {
     const node = nodes[i]!;
-    if (
-      TREE_ENTRY_TYPES.has(node.entryType) ||
-      (node.parentId !== null && idToParent.has(node.parentId))
-    ) {
+    if (isLinkedOrTreeNode(node)) {
       activeLeafId = node.entryId;
       break;
     }
@@ -268,10 +262,7 @@ export function computeActiveBranchState(nodes: ReadonlyArray<EntryGraphNode>): 
 
   let leafCount = 0;
   for (const node of nodes) {
-    const isTreeNode =
-      TREE_ENTRY_TYPES.has(node.entryType) ||
-      (node.parentId !== null && idToParent.has(node.parentId));
-    if (isTreeNode && !hasChildren.has(node.entryId)) {
+    if (isLinkedOrTreeNode(node) && !hasChildren.has(node.entryId)) {
       leafCount++;
     }
   }
@@ -404,16 +395,13 @@ function normalizeScannedRecord(params: {
     } else if (role === "toolResult") {
       toolName = typeof msg.toolName === "string" ? msg.toolName : null;
       isError = Boolean(msg.isError);
-      const extracted = extractTextFromContent(msg.content);
-      // Keep raw tool output out of dialogue text_content to prevent FTS noise;
-      // preserve concise error summary when a tool fails.
-      if (isError && extracted.text) {
-        errorSummary = truncateText(extracted.text, 600);
+      if (isError) {
+        const extracted = extractTextFromContent(msg.content);
+        if (extracted.text) {
+          errorSummary = truncateText(extracted.text, 600);
+        }
       }
-    } else if (role === "system") {
-      // System prompt checkpoints stay in the JSONL file only (not indexed in dialogue FTS)
-      textContent = "";
-    } else {
+    } else if (role !== "system") {
       const extracted = extractTextFromContent(msg.content);
       textContent = extracted.text;
     }
@@ -734,10 +722,6 @@ export interface ParsedTailResult {
   newEndedAt: string | null;
 }
 
-/**
- * Reads and parses ONLY `[startByteOffset, fileSize)` from disk.
- * Never touches the already-indexed prefix of the JSONL file.
- */
 export function parseSessionTail(
   options: ParseSessionTailOptions,
 ): ParsedTailResult {
@@ -782,7 +766,6 @@ export function parseSessionTail(
       try {
         closeSync(fd);
       } catch {
-        // Ignore close errors
       }
     }
   }

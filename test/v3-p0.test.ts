@@ -85,7 +85,6 @@ test("v2 -> v3 migration preserves worktrees and unrelated meta, drops raw_json,
     ]),
   );
 
-  // Build an authentic v2 database on disk before opening with v3 code.
   const dbPath = join(projectDir, ".pi", "old-school-memory.sqlite");
   mkdirSync(join(projectDir, ".pi"), { recursive: true });
   appendNote(dbPath, {
@@ -269,22 +268,18 @@ test("relaxed CJK, mixed CJK+ASCII, and infix substring fallback match cleanly",
   const db = openMemoryDb(location.dbPath);
   t.after(() => db.close());
 
-  // 缓存策略 -> strict phrase fails on 缓存的策略, relaxed bigram OR succeeds
   const cjkRelaxed = searchMemory(db, { query: "缓存策略" });
   assert.equal(cjkRelaxed.length, 1);
   assert.equal(cjkRelaxed[0]!.entryId, "u1");
 
-  // Mixed query: SQLite DB 锁 matches u2 strictly (even though SQLite was adjacent to CJK!)
   const mixedStrict = searchMemory(db, { query: "SQLite DB 锁" });
   assert.equal(mixedStrict.length, 1);
   assert.equal(mixedStrict[0]!.entryId, "u2");
 
-  // Mixed query relaxed fallback when an extra absent token is present
   const mixedRelaxed = searchMemory(db, { query: "SQLite DB 锁 不存在关键词" });
   assert.equal(mixedRelaxed.length, 1);
   assert.equal(mixedRelaxed[0]!.entryId, "u2");
 
-  // ASCII infix substring falls back to bounded instr() scan on fts_docs
   const infixHits = searchMemory(db, { query: "rain_dp", scope: "tool" });
   assert.equal(infixHits.length, 1);
   assert.equal(infixHits[0]!.entryId, "a1");
@@ -371,10 +366,8 @@ test("scope=all excludes thinking by default, deduplicates (session_id, entry_id
   const db = openMemoryDb(location.dbPath);
   t.after(() => db.close());
 
-  // Excluded by default under scope=all
   assert.equal(searchMemory(db, { query: "PRIVATE_THOUGHT_ONLY" }).length, 0);
 
-  // Returned when includeThinking=true or scope="thinking"
   const withThinking = searchMemory(db, {
     query: "PRIVATE_THOUGHT_ONLY",
     includeThinking: true,
@@ -389,7 +382,6 @@ test("scope=all excludes thinking by default, deduplicates (session_id, entry_id
   assert.equal(scopedThinking.length, 1);
   assert.equal(scopedThinking[0]!.scope, "thinking");
 
-  // Deduplicated by (session_id, entry_id) when scope="all": dialogue beats tool
   const deduped = searchMemory(db, {
     query: "SHARED_DEDUP_TERM",
     includeThinking: true,
@@ -398,7 +390,6 @@ test("scope=all excludes thinking by default, deduplicates (session_id, entry_id
   assert.equal(deduped[0]!.scope, "dialogue");
   assert.equal(deduped[0]!.entryId, "a1");
 
-  // Explicit tool scope still finds the tool doc
   const toolOnly = searchMemory(db, {
     query: "SHARED_DEDUP_TERM",
     scope: "tool",
@@ -418,7 +409,6 @@ test("multi-query RRF, branch/file filters, enriched SearchHit, extension & CLI 
   git(projectDir, ["add", "other.ts"]);
   git(projectDir, ["commit", "-q", "-m", "feat: prompt cache baseline"]);
 
-  // Session 1 on main (English only)
   writeFileSync(
     join(sessionDir, "2026-12-10_main-sess.jsonl"),
     jsonl([
@@ -449,7 +439,6 @@ test("multi-query RRF, branch/file filters, enriched SearchHit, extension & CLI 
   );
   syncProjectMemory({ cwd: projectDir, agentDir });
 
-  // Switch branch to feat/cache and add a bilingual session
   git(projectDir, ["checkout", "-q", "-b", "feat/cache"]);
   writeFileSync(
     join(sessionDir, "2026-12-10_cache-sess.jsonl"),
@@ -487,7 +476,6 @@ test("multi-query RRF, branch/file filters, enriched SearchHit, extension & CLI 
   const db = openMemoryDb(location.dbPath);
   t.after(() => db.close());
 
-  // RRF fusion ranks the bilingual document matching BOTH queries #1
   const rrfHits = searchMemory(db, {
     queries: ["prompt cache", "提示词缓存"],
     scope: "dialogue",
@@ -499,7 +487,6 @@ test("multi-query RRF, branch/file filters, enriched SearchHit, extension & CLI 
   assert.equal(rrfHits[0]!.gitBranch, "feat/cache");
   assert.ok(rrfHits[0]!.score > rrfHits[1]!.score);
 
-  // Branch filter
   const branchHits = searchMemory(db, {
     query: "prompt cache",
     scope: "dialogue",
@@ -510,7 +497,6 @@ test("multi-query RRF, branch/file filters, enriched SearchHit, extension & CLI 
     ["cache-sess"],
   );
 
-  // File filter
   const fileHits = searchMemory(db, {
     query: "prompt cache",
     scope: "dialogue",
@@ -521,7 +507,6 @@ test("multi-query RRF, branch/file filters, enriched SearchHit, extension & CLI 
     ["cache-sess"],
   );
 
-  // Extension tool supports `queries`, `branch`, `file`, `include_thinking`, and rejects empty
   const tools = new Map<
     string,
     { execute: (...args: unknown[]) => Promise<{ content: Array<{ text: string }> }> }
@@ -573,9 +558,7 @@ test("multi-query RRF, branch/file filters, enriched SearchHit, extension & CLI 
   assert.equal(extPayload.hits[0]!.gitBranch, "feat/cache");
   assert.ok(extPayload.hits[0]!.score > 0);
 
-  // CLI flags: --queries, --branch, --file, --q
   const cliEnv = { ...process.env, HOME: root };
-  // Put sessions under HOME/.pi/agent so CLI finds them too
   const cliSessionDir = getPiSessionDir(projectDir, join(root, ".pi", "agent"));
   mkdirSync(cliSessionDir, { recursive: true });
   const cliOut = execFileSync(
@@ -683,7 +666,6 @@ test("incremental tail sync handles head/tail rewrites, partial trailing lines, 
   const db = openMemoryDb(location.dbPath);
   t.after(() => db.close());
 
-  // Plant a fallback pin: milestone, then append a flushed custom note -> pin: row cleaned up
   insertPinNote(db, {
     sessionId: "tail-sess",
     entryId: "u2",
@@ -693,7 +675,6 @@ test("incremental tail sync handles head/tail rewrites, partial trailing lines, 
   });
   assert.equal(searchMemory(db, { query: "TEMP_PIN_FALLBACK", scope: "note" }).length, 1);
 
-  // Append a partial incomplete line first, sync, then complete it
   const noteRec = {
     type: "custom",
     id: "n1",
@@ -716,7 +697,6 @@ test("incremental tail sync handles head/tail rewrites, partial trailing lines, 
     "obsolete pin: row must be cleaned up when real note arrives",
   );
 
-  // Label add then clear via tail sync
   appendFileSync(
     file,
     JSON.stringify({
@@ -745,7 +725,6 @@ test("incremental tail sync handles head/tail rewrites, partial trailing lines, 
   syncProjectMemory({ cwd: projectDir, agentDir, syncGit: false });
   assert.equal(searchMemory(db, { query: "TEMP_LABEL_XYZ", scope: "note" }).length, 0);
 
-  // Rewriting the HEAD line (seq=1) while growing the file must trigger a full rebuild
   const e1Rewritten = userMsg(
     "u1",
     null,
@@ -759,7 +738,6 @@ test("incremental tail sync handles head/tail rewrites, partial trailing lines, 
   assert.equal(searchMemory(db, { query: "HEAD_REWRITTEN" }).length, 1);
   assert.equal(searchMemory(db, { query: "EXTRA_GROWTH" }).length, 1);
 
-  // Rewriting the TAIL line (seq=N) while growing the file must also trigger a full rebuild
   const e3Rewritten = userMsg(
     "u3",
     "u2",
@@ -819,7 +797,6 @@ test("activeBranchIds stays resilient when trailing metadata entries have parent
     .get() as { branch_count: number };
   assert.equal(sess1.branch_count, 1);
 
-  // Also test appending a trailing unlinked custom metadata entry via incremental tail sync
   appendFileSync(
     file,
     JSON.stringify({

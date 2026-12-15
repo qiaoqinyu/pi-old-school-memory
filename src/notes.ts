@@ -115,11 +115,6 @@ function parseNoteLine(line: string): NoteRecord | null {
 
 export const NOTE_MILESTONE_PREFIX = "agent-note:";
 
-/**
- * Index every note from the given logs that the database does not hold yet.
- * Skips reading unchanged `.notes.jsonl` files via stat (`mtimeMs:size`) stored
- * in `meta` under `notes_log_sig:<path>` unless `force` is true.
- */
 export function ingestNoteLogs(
   db: DatabaseSync,
   stmts: MemoryStatements,

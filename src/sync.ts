@@ -258,11 +258,6 @@ function writeMilestone(
   });
 }
 
-/**
- * When a flushed session note arrives, remove any obsolete `pin:standalone:...`
- * fallback row (`session_id IS NULL`) matching `(kind, summary)` so notes pinned
- * before a sessionId existed never duplicate once flushed.
- */
 function removeObsoleteStandalonePins(
   stmts: MemoryStatements,
   milestones: ReadonlyArray<ParsedMilestone>,
@@ -317,11 +312,6 @@ interface EntryLocatorRow {
 
 const SESSION_BATCH_SIZE = 20;
 
-/**
- * Verifies head (`seq = 1`) and tail (`seq = prev.entryCount`) entry hashes at
- * their recorded byte offsets so an append-only tail sync never trusts a
- * rewritten or truncated file.
- */
 function verifyTailSyncEligibility(
   stmts: MemoryStatements,
   filePath: string,
@@ -386,11 +376,6 @@ function verifyTailSyncEligibility(
   return tailLoc;
 }
 
-/**
- * Flip `is_active_branch` on entries whose branch membership changed.
- * Updates `entries` and `fts_docs` (indexed on `(session_id, entry_id)`) without
- * touching `memory_fts`. Milestone docs keep `is_active_branch = 1`.
- */
 function applyActiveFlags(
   db: DatabaseSync,
   stmts: MemoryStatements,
@@ -434,7 +419,6 @@ function applySessionTailIntoDb(
   let newBranchCount = prev.branchCount;
 
   if (tail.entries.length > 0) {
-    // Fast path: every new entry chains linearly off the previous active leaf.
     let isLinear = tailLoc.is_active_branch === 1;
     if (isLinear) {
       let expectedParent = tailLoc.entry_id;
@@ -503,8 +487,6 @@ function applySessionTailIntoDb(
       seqByEntryId.set(entry.entryId, entry.seq);
     }
 
-    // If a flushed custom note arrives for a session that had a temporary `pin:`
-    // fallback row, remove obsolete `pin:` rows so notes never duplicate.
     if (tail.milestones.some((ms) => isNoteKind(ms.kind))) {
       const pins = stmts.selectPinMilestonesBySession.all(
         prev.sessionId,
@@ -1021,8 +1003,6 @@ function syncProjectMemoryOnDb(
     });
   }
 
-  // Reconcile note supersession across sessions and external note logs.
-  // Only opens a write transaction when rows actually need flipping.
   reconcileSupersessions(db);
 
   // 4. Incrementally sync git commits when refs change

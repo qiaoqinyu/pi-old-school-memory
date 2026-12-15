@@ -100,11 +100,6 @@ function findGitDir(startCwd: string): string | null {
   }
 }
 
-/**
- * Current branch name, or `detached@<short-sha>`. Reads `.git/HEAD` directly
- * (including linked worktrees) to avoid spawning git on the hot path, falling
- * back to git CLI for detached/packed/unusual states.
- */
 export function readCurrentBranch(cwd: string): string | null {
   if (!process.env.GIT_DIR) {
     const gitDir = findGitDir(cwd);
@@ -118,7 +113,6 @@ export function readCurrentBranch(cwd: string): string | null {
           return `detached@${head.slice(0, 7)}`;
         }
       } catch {
-        // Fall through to git CLI below
       }
     }
   }
@@ -167,17 +161,11 @@ function readRefShaFromDir(dir: string, refName: string): string | null {
       }
     }
   } catch {
-    // packed-refs may not exist
   }
 
   return null;
 }
 
-/**
- * Full 40-char HEAD commit SHA, or `null` outside a git repo or on an unborn
- * branch. Reads `.git/HEAD` + ref / `packed-refs` directly before falling back
- * to `git rev-parse HEAD`.
- */
 export function readHeadSha(cwd: string): string | null {
   if (!process.env.GIT_DIR) {
     const gitDir = findGitDir(cwd);
@@ -200,7 +188,6 @@ export function readHeadSha(cwd: string): string | null {
         }
       }
     } catch {
-      // Fall through to git CLI fallback
     }
   }
 

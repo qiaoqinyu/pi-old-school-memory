@@ -150,16 +150,11 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
 
-  // DDL only runs on a database older than this code (~3ms saved per open). A
-  // newer database is left alone rather than having its version lowered. Re-read
-  // user_version inside BEGIN IMMEDIATE so two concurrent openers cannot both
-  // run the migration wipe.
   if (getUserVersion(db) < SCHEMA_VERSION) {
     runInTransaction(db, () => {
       const version = getUserVersion(db);
       if (version >= SCHEMA_VERSION) return;
       if (version === 3) {
-        // Fast in-place v3 -> v4 migration: preserves all indexed data with zero wipe.
         db.exec(
           "ALTER TABLE milestones ADD COLUMN status TEXT NOT NULL DEFAULT 'active';",
         );
@@ -172,9 +167,6 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
         );
       } else {
         if (version > 0 && version < 3) {
-          // v3+ replaces entries.raw_json with byte offsets/hashes and splits FTS5
-          // into indexed fts_docs + contentless porter unicode61 memory_fts.
-          // Preserve worktrees and unrelated meta rows; next sync rebuilds the rest.
           db.exec("DROP TABLE IF EXISTS memory_fts;");
           db.exec("DROP TABLE IF EXISTS fts_docs;");
           db.exec("DROP TABLE IF EXISTS entries;");
@@ -407,11 +399,6 @@ export function deleteFtsByWhere(
   db.prepare(`DELETE FROM fts_docs WHERE ${whereSql}`).run(...params);
 }
 
-/**
- * Inserts or replaces a paired `(fts_docs, memory_fts)` document.
- * Always removes any prior doc_id from `memory_fts` BEFORE `fts_docs` so the
- * contentless FTS5 index never accumulates orphan rowids.
- */
 export function upsertFtsDoc(stmts: MemoryStatements, doc: FtsDocInput): void {
   deleteFtsByDocId(stmts, doc.docId);
   const res = stmts.insertFtsDoc.run(
@@ -474,11 +461,6 @@ function applySupersessionUpdates(db: DatabaseSync, milestoneIds: string[]): voi
   }
 }
 
-/**
- * Marks any milestone referenced by another milestone's `supersedes_id` as
- * `superseded` in both `milestones` and `fts_docs`. Opens a write transaction
- * only when at least one row actually needs updating.
- */
 export function reconcileSupersessions(
   db: DatabaseSync,
   inTransaction = false,
