@@ -7,11 +7,15 @@ import { openMemoryDb, upsertFtsDocWithDb } from "../src/db.ts";
 import { buildFtsQueryPlans } from "../src/fts.ts";
 import { getPiSessionDir } from "../src/paths.ts";
 import {
+  getTimeline,
   readSessionEntries,
   runReadOnlySql,
   searchMemory,
 } from "../src/queries.ts";
-import { MEMORY_NOTE_CUSTOM_TYPE } from "../src/session-parser.ts";
+import {
+  MEMORY_NOTE_CUSTOM_TYPE,
+  TIMELINE_CUSTOM_TYPE,
+} from "../src/session-parser.ts";
 import { syncProjectMemory } from "../src/sync.ts";
 
 test("parses branches, compactions, labels, notes, CJK short/long search, and enforces read-only SQL", (t) => {
@@ -340,4 +344,159 @@ test("RRF fusion leaves ordering unchanged when an extra query branch is empty",
     queries: ["ALPHA_TITLE", "NO_SUCH_TERM_XYZ"],
   }).map((hit) => hit.docId);
   assert.deepEqual(fused, single);
+});
+
+test("timeline references prioritize session links and --no-git keeps pinned notes", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-timeline-ref-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const db = openMemoryDb(join(root, "memory.sqlite"));
+  t.after(() => db.close());
+  const insert = db.prepare(
+    `INSERT INTO milestones
+       (milestone_id, kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  insert.run("m-note-session", "decision", "2026-01-04T00:00:00.000Z", "sess-1", "entry-9", "main", "abcdef1234567890", "[decision] note with commit", "note with commit");
+  insert.run("m-standalone", "note", "2026-01-03T00:00:00.000Z", null, null, null, "1234567890abcdef", "[note] standalone", "standalone");
+  insert.run("m-git", "git_commit", "2026-01-02T00:00:00.000Z", null, null, "main", "fedcba0987654321", "commit subject", "commit body");
+  insert.run("m-branch", "branch_summary", "2026-01-01T00:00:00.000Z", "sess-2", "entry-3", "exp", "9999999999999999", "Abandoned branch", "summary");
+
+  const all = getTimeline(db, { limit: 20 });
+  const byTitle = new Map(all.map((item) => [item.title, item]));
+  assert.equal(byTitle.get("[decision] note with commit")!.ref, "sess-1#entry-9");
+  const standalone = byTitle.get("[note] standalone")!.ref;
+  assert.ok(standalone === "m-standalone" || standalone === "note");
+  assert.notEqual(standalone, "1234567");
+  assert.equal(byTitle.get("commit subject")!.ref, "fedcba0");
+  assert.equal(byTitle.get("Abandoned branch")!.ref, "sess-2#entry-3");
+
+  const noGit = getTimeline(db, { limit: 20, includeGit: false });
+  const noGitTitles = noGit.map((item) => item.title);
+  assert.ok(!noGitTitles.includes("commit subject"));
+  assert.ok(noGitTitles.includes("[decision] note with commit"));
+  assert.ok(noGitTitles.includes("[note] standalone"));
+});
+
+test("timeline custom messages stay readable but are excluded from dialogue FTS across sync modes", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-timeline-msg-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const projectDir = join(root, "proj");
+  const agentDir = join(root, "agent");
+  mkdirSync(projectDir, { recursive: true });
+  const sessionDir = getPiSessionDir(projectDir, agentDir);
+  mkdirSync(sessionDir, { recursive: true });
+  const file = join(sessionDir, "2026-12-12_timeline.jsonl");
+  const header = {
+    type: "session",
+    id: "timeline-sess",
+    timestamp: "2026-12-12T08:00:00.000Z",
+    cwd: projectDir,
+  };
+  const user = {
+    type: "message",
+    id: "u1",
+    parentId: null,
+    timestamp: "2026-12-12T08:01:00.000Z",
+    message: { role: "user", content: [{ type: "text", text: "ordinary user text" }] },
+  };
+  const timelineMessage = {
+    type: "custom_message",
+    customType: TIMELINE_CUSTOM_TYPE,
+    id: "tl1",
+    parentId: "u1",
+    timestamp: "2026-12-12T08:02:00.000Z",
+    content: "Project Memory Timeline\n2026-12-12 | NOTE | timeline rendered body SECRET_TIMELINE_BODY",
+    display: true,
+  };
+  const otherCustom = {
+    type: "custom_message",
+    customType: "other-extension:notice",
+    id: "cm1",
+    parentId: "tl1",
+    timestamp: "2026-12-12T08:03:00.000Z",
+    content: "UNRELATED_CUSTOM_MESSAGE_SEARCHABLE",
+    display: true,
+  };
+  // Initial sync already contains a timeline message plus a normal custom_message.
+  writeFileSync(
+    file,
+    [header, user, timelineMessage, otherCustom]
+      .map((row) => JSON.stringify(row))
+      .join("\n") + "\n",
+  );
+  const { location } = syncProjectMemory({ cwd: projectDir, agentDir, syncGit: false });
+  const db = openMemoryDb(location.dbPath);
+  t.after(() => db.close());
+
+  const assertState = () => {
+    assert.equal(searchMemory(db, { query: "Project Memory Timeline" }).length, 0);
+    assert.equal(searchMemory(db, { query: "SECRET_TIMELINE_BODY" }).length, 0);
+    const ftsRows = db
+      .prepare("SELECT COUNT(*) AS n FROM fts_docs WHERE entry_id = ?")
+      .get("tl1") as { n: number };
+    assert.equal(ftsRows.n, 0);
+    const row = db
+      .prepare("SELECT text_content, seq, parent_id FROM entries WHERE session_id = ? AND entry_id = ?")
+      .get("timeline-sess", "tl1") as { text_content: string; seq: number; parent_id: string };
+    assert.match(row.text_content, /Project Memory Timeline/);
+    assert.match(row.text_content, /SECRET_TIMELINE_BODY/);
+    assert.equal(row.seq, 2);
+    assert.equal(row.parent_id, "u1");
+    const read = readSessionEntries(db, { sessionId: "timeline-sess", fromSeq: 1, toSeq: 5 });
+    const rendered = read.entries.find((entry) => entry.entryId === "tl1");
+    assert.ok(rendered, "timeline custom message must remain readable via memory_read");
+    assert.match(rendered.content, /SECRET_TIMELINE_BODY/);
+    assert.equal(rendered.parentId, "u1");
+    assert.equal(searchMemory(db, { query: "UNRELATED_CUSTOM_MESSAGE_SEARCHABLE" }).length, 1);
+  };
+
+  assertState();
+
+  // Incremental append of another timeline message + a normal custom_message.
+  const secondTimeline = {
+    ...timelineMessage,
+    id: "tl2",
+    parentId: "cm1",
+    timestamp: "2026-12-12T08:04:00.000Z",
+    content: "Project Memory Timeline\nSECOND_HISTORICAL_TIMELINE_BODY",
+  };
+  const secondCustom = {
+    ...otherCustom,
+    id: "cm2",
+    parentId: "tl1",
+    timestamp: "2026-12-12T08:05:00.000Z",
+    content: "SECOND_UNRELATED_CUSTOM_SEARCHABLE",
+  };
+  appendFileSync(
+    file,
+    JSON.stringify(secondCustom) + "\n" + JSON.stringify(secondTimeline) + "\n",
+  );
+  syncProjectMemory({ cwd: projectDir, agentDir, syncGit: false });
+  assertState();
+  assert.equal(searchMemory(db, { query: "SECOND_UNRELATED_CUSTOM_SEARCHABLE" }).length, 1);
+  assert.equal(searchMemory(db, { query: "SECOND_HISTORICAL_TIMELINE_BODY" }).length, 0);
+  const row2 = db
+    .prepare("SELECT text_content FROM entries WHERE session_id = ? AND entry_id = ?")
+    .get("timeline-sess", "tl2") as { text_content: string };
+  assert.match(row2.text_content, /SECOND_HISTORICAL_TIMELINE_BODY/);
+
+  // Force rebuild keeps the same behavior and clears any historical FTS row.
+  db.prepare(
+    "INSERT INTO fts_docs (doc_id, scope, session_id, entry_id, seq, role, git_branch, timestamp, is_active_branch, files_json, title, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(
+    "entry:timeline-sess:tl1",
+    "dialogue",
+    "timeline-sess",
+    "tl1",
+    2,
+    "custom",
+    null,
+    "2026-12-12T08:02:00.000Z",
+    1,
+    "[]",
+    "custom",
+    "SECRET_TIMELINE_BODY",
+  );
+  syncProjectMemory({ cwd: projectDir, agentDir, syncGit: false, force: true });
+  assertState();
 });

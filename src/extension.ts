@@ -19,7 +19,7 @@ import {
   runReadOnlySql,
   searchMemory,
 } from "./queries.ts";
-import { MEMORY_NOTE_CUSTOM_TYPE } from "./session-parser.ts";
+import { MEMORY_NOTE_CUSTOM_TYPE, TIMELINE_CUSTOM_TYPE } from "./session-parser.ts";
 import { withSyncedMemoryDb } from "./sync.ts";
 import {
   isNoteKind,
@@ -690,7 +690,7 @@ export function registerMemoryExtension(
       );
       pi.sendMessage(
         {
-          customType: "pi-old-school-memory:timeline",
+          customType: TIMELINE_CUSTOM_TYPE,
           content: rendered,
           display: true,
         },

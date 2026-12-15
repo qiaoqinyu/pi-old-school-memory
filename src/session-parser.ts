@@ -12,6 +12,7 @@ import {
 } from "./types.ts";
 
 export const MEMORY_NOTE_CUSTOM_TYPE = "pi-old-school-memory:note";
+export const TIMELINE_CUSTOM_TYPE = "pi-old-school-memory:timeline";
 const LEGACY_NOTE_CUSTOM_TYPE = "pi-memory:note";
 
 export const TREE_ENTRY_TYPES: ReadonlySet<string> = new Set([
@@ -372,6 +373,7 @@ function normalizeScannedRecord(params: {
   let sessionName: string | null = null;
   let isUserTurn = false;
   let userFirstLine: string | null = null;
+  let skipDialogueFts = false;
 
   if (entryType === "message" && rec.message && typeof rec.message === "object") {
     const msg = rec.message;
@@ -449,6 +451,9 @@ function normalizeScannedRecord(params: {
     role = "custom";
     const extracted = extractTextFromContent(rec.content);
     textContent = extracted.text;
+    if (rec.customType === TIMELINE_CUSTOM_TYPE) {
+      skipDialogueFts = true;
+    }
   } else if (
     entryType === "custom" &&
     (rec.customType === MEMORY_NOTE_CUSTOM_TYPE ||
@@ -526,6 +531,7 @@ function normalizeScannedRecord(params: {
       byteOffset,
       byteLength,
       lineHash,
+      ...(skipDialogueFts ? { skipDialogueFts: true } : {}),
     },
     milestone,
     labelUpdate,

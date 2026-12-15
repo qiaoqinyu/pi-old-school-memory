@@ -143,6 +143,7 @@ function writeEntry(
 
   // High-signal dialogue FTS (user / assistant / custom_message)
   if (
+    !entry.skipDialogueFts &&
     entry.textContent.trim().length > 0 &&
     (entry.role === "user" ||
       entry.role === "assistant" ||

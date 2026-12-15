@@ -12,6 +12,8 @@ Instead of prematurely compressing every conversation turn into lossy facts or b
 Timestamps are stored as UTC ISO-8601 across sessions, entries and Git commits, so date filters and ordering compare directly. A date-only `since`/`until` value covers that whole day.
 
 Session logs are append-only, so the index follows the same rule. Tail sync verifies head/tail entry hashes and reads only newly appended bytes `[synced_byte_offset, fileSize)`; a rewritten or truncated log falls back to a full rebuild, and `/memory-sync` forces one. The index is refreshed when a tool or slash command reads it, not on every turn.
+
+`/timeline` custom messages stay in the lossless session log and remain readable with `memory_read`, but they are not indexed into dialogue FTS. To clear `/timeline` messages indexed by older versions and compact the database, run `/memory-sync` or `pi-memory sync --force` while the project memory is idle.
 - **L0 (Minimal Hot Cache)**: A compact, session-stable `<project_memory>` suffix appended via `before_agent_start` (preserving KV / Prompt Cache) with counts, branch-aware recent sessions (prioritizing the current branch), and active pinned notes (prioritizing `decision`/`deadend`, excluding `superseded`/`resolved`, and flagging code-drift staleness when later commits modify cited files).
 
 ### Storage Location (Multi-Worktree Friendly)

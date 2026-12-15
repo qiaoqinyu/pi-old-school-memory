@@ -1206,13 +1206,14 @@ export function getTimeline(
 
   const milestones = db
     .prepare(
-      `SELECT kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary
+      `SELECT milestone_id, kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary
        FROM milestones
        ${msWhereSql}
        ORDER BY timestamp DESC
        LIMIT ?`,
     )
     .all(...msParams, limit) as Array<{
+    milestone_id: string;
     kind: MilestoneKind;
     timestamp: string;
     session_id: string | null;
@@ -1224,11 +1225,12 @@ export function getTimeline(
   }>;
 
   for (const m of milestones) {
-    const ref = m.commit_sha
-      ? m.commit_sha.slice(0, 7)
-      : m.session_id
-        ? `${m.session_id}${m.entry_id ? `#${m.entry_id}` : ""}`
-        : "note";
+    const ref =
+      m.kind === "git_commit" && m.commit_sha
+        ? m.commit_sha.slice(0, 7)
+        : m.session_id
+          ? `${m.session_id}${m.entry_id ? `#${m.entry_id}` : ""}`
+          : m.milestone_id || "note";
     items.push({
       timestamp: m.timestamp,
       kind: m.kind,

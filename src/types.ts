@@ -68,6 +68,7 @@ export interface ParsedSessionEntry {
   byteOffset: number;
   byteLength: number;
   lineHash: string;
+  skipDialogueFts?: boolean;
 }
 
 export interface ParsedMilestone {
