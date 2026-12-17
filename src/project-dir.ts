@@ -5,22 +5,22 @@ import { isAbsolute, join, resolve } from "node:path";
 /**
  * Resolves the target project directory for cross-project memory access.
  *
- * A missing or blank value falls back to `fallbackCwd`. Leading `~` and `~/`
- * expand to the current user's home directory, relative paths resolve against
- * `fallbackCwd`, and the result must be an existing directory.
+ * A missing or blank value falls back to `fallbackCwd`. Non-blank paths are
+ * used verbatim, including any leading or trailing whitespace. Leading `~` and
+ * `~/` expand to the current user's home directory, relative paths resolve
+ * against `fallbackCwd`, and the result must be an existing directory.
  */
 export function resolveTargetProjectDir(
   projectDir: string | undefined,
   fallbackCwd: string,
 ): string {
-  const raw = projectDir?.trim();
-  if (!raw) return resolve(fallbackCwd);
+  if (!projectDir || projectDir.trim() === "") return resolve(fallbackCwd);
 
-  let expanded = raw;
-  if (raw === "~") {
+  let expanded = projectDir;
+  if (projectDir === "~") {
     expanded = homedir();
-  } else if (raw.startsWith("~/")) {
-    expanded = join(homedir(), raw.slice(2));
+  } else if (projectDir.startsWith("~/")) {
+    expanded = join(homedir(), projectDir.slice(2));
   }
   const resolved = isAbsolute(expanded)
     ? resolve(expanded)

@@ -183,12 +183,16 @@ test("resolveTargetProjectDir falls back, expands ~, resolves relative paths, an
   const repo = join(home, "repo");
   mkdirSync(join(repo, "sub"), { recursive: true });
   mkdirSync(join(home, "other"), { recursive: true });
+  const spaced = join(home, "repo ");
+  mkdirSync(spaced, { recursive: true });
   writeFileSync(join(repo, "file.txt"), "x");
 
   assert.equal(resolveTargetProjectDir(undefined, repo), repo);
   assert.equal(resolveTargetProjectDir("   ", repo), repo);
   assert.equal(resolveTargetProjectDir("sub", repo), join(repo, "sub"));
   assert.equal(resolveTargetProjectDir("./sub/..", repo), repo);
+  assert.equal(resolveTargetProjectDir(spaced, repo), spaced);
+  assert.equal(resolveTargetProjectDir("repo ", home), spaced);
   assert.throws(
     () => resolveTargetProjectDir("missing", repo),
     /project_dir does not exist/,
@@ -741,4 +745,105 @@ test("CLI -C/--project-dir targets another project across all subcommands, inclu
   const notDir = failing("sessions", "--project-dir", join(repo, "README.md"));
   assert.equal(notDir.code, 1);
   assert.match(notDir.stderr, /project_dir is not a directory/);
+});
+
+test("extension memory_pin preserves trailing spaces in project_dir and writes only the intended repo", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-pdir-ext-space-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const agentDir = join(root, "agent");
+  const repo = join(root, "repo");
+  const spacedRepo = join(root, "repo ");
+  initRepo(repo, "feat: PLAIN_REPO_COMMIT");
+  initRepo(spacedRepo, "feat: SPACED_REPO_COMMIT");
+  const workspace = join(root, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  const wsSession = writeSession(
+    workspace,
+    agentDir,
+    "2026-12-17_raft.jsonl",
+    "raft-sess",
+    "RAFT_TOKEN",
+    "2026-12-17T08:00:00Z",
+  );
+  const h = makeHarness(agentDir);
+  const ctx = makeCtx(workspace, wsSession.dir, "raft-sess");
+  h.handlers.get("session_start")!({}, ctx);
+
+  const pinned = await h.call(
+    "memory_pin",
+    {
+      kind: "decision",
+      text: "EXT_SPACED_PIN",
+      agent: "Executor1",
+      project_dir: spacedRepo,
+    },
+    ctx,
+  );
+  const spacedDb = join(spacedRepo, ".git", "pi-old-school-memory", "memory.sqlite");
+  const plainDb = join(repo, ".git", "pi-old-school-memory", "memory.sqlite");
+  assert.equal(pinned.payload.dbPath, spacedDb);
+  assert.ok(existsSync(`${spacedDb}.notes.jsonl`));
+  assert.match(readFileSync(`${spacedDb}.notes.jsonl`, "utf8"), /EXT_SPACED_PIN/);
+  assert.equal(existsSync(plainDb), false);
+  assert.equal(existsSync(`${plainDb}.notes.jsonl`), false);
+  assert.equal(h.appended.length, 0);
+
+  const found = await h.call(
+    "memory_search",
+    { query: "EXT_SPACED_PIN", scope: "note", project_dir: spacedRepo },
+    ctx,
+  );
+  assert.equal(found.payload.count, 1);
+});
+
+test("CLI -C preserves trailing spaces in explicit paths, pinning only the intended repo and keeping blank fallback", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-pdir-cli-space-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  mkdirSync(home, { recursive: true });
+  const repo = join(home, "repo");
+  const spacedRepo = join(home, "repo ");
+  initRepo(repo, "feat: PLAIN_REPO_COMMIT");
+  initRepo(spacedRepo, "feat: SPACED_REPO_COMMIT");
+  const repoDb = join(repo, ".git", "pi-old-school-memory", "memory.sqlite");
+  const spacedDb = join(spacedRepo, ".git", "pi-old-school-memory", "memory.sqlite");
+  const elsewhere = join(root, "elsewhere");
+  mkdirSync(elsewhere, { recursive: true });
+  const env = { ...process.env, HOME: home, ...GIT_ENV };
+  const runFrom = (cwd: string, ...args: string[]) =>
+    execFileSync(process.execPath, [CLI, ...args], {
+      cwd,
+      env,
+      encoding: "utf8",
+    });
+  const run = (...args: string[]) => runFrom(elsewhere, ...args);
+  const json = (...args: string[]) => JSON.parse(run(...args));
+
+  const where = json("where", "-C", spacedRepo);
+  assert.equal(where.dbPath, spacedDb);
+  assert.equal(where.isGitRepo, true);
+
+  const pinned = json("pin", "-C", spacedRepo, "decision", "SPACED_TARGET_PIN", "--agent", "Executor1");
+  assert.equal(pinned.dbPath, spacedDb);
+  assert.equal(pinned.isGitRepo, true);
+  assert.ok(existsSync(`${spacedDb}.notes.jsonl`));
+  assert.match(readFileSync(`${spacedDb}.notes.jsonl`, "utf8"), /SPACED_TARGET_PIN/);
+  // The neighboring repo with the trimmed name is untouched.
+  assert.equal(existsSync(repoDb), false);
+  assert.equal(existsSync(`${repoDb}.notes.jsonl`), false);
+
+  assert.equal(json("search", "-C", spacedRepo, "SPACED_TARGET_PIN", "--scope", "note").length, 1);
+  assert.equal(json("search", "-C", repo, "SPACED_TARGET_PIN", "--scope", "note").length, 0);
+  assert.equal(existsSync(`${repoDb}.notes.jsonl`), false);
+
+  // Relative path with a trailing space resolves verbatim against cwd.
+  const relative = JSON.parse(runFrom(home, "where", "-C", "repo ")) as {
+    dbPath: string;
+  };
+  assert.equal(relative.dbPath, spacedDb);
+
+  // Pure whitespace still falls back to the caller's directory.
+  const blank = json("where", "-C", "   ");
+  assert.equal(blank.dbPath, join(elsewhere, ".pi", "old-school-memory.sqlite"));
+  assert.equal(blank.isGitRepo, false);
 });
