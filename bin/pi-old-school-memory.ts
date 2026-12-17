@@ -13,6 +13,7 @@ import { MEMORY_DB_SCHEMA_SUMMARY } from "../src/db.ts";
 import { readHeadSha, resolveProjectLocation } from "../src/git.ts";
 import { appendNote, NOTE_MILESTONE_PREFIX } from "../src/notes.ts";
 import { ensureDatabaseIgnored } from "../src/paths.ts";
+import { resolveTargetProjectDir } from "../src/project-dir.ts";
 import {
   formatTimelineText,
   getTimeline,
@@ -33,6 +34,11 @@ import {
 const USAGE = `pi-old-school-memory: search and write the shared project memory of Pi sessions, agent notes and git history.
 
 Usage: pi-old-school-memory <command> [options]
+
+Global options
+  -C, --project-dir <DIR>                run against another project directory
+                                         (default: current directory; supports ~/... and
+                                         relative paths)
 
 Read
   where                                  print the database path for this directory
@@ -101,6 +107,7 @@ function main(): void {
       supersedes: { type: "string" },
       status: { type: "string" },
       force: { type: "boolean" },
+      "project-dir": { type: "string", short: "C" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -115,8 +122,10 @@ function main(): void {
     return;
   }
 
+  const targetCwd = resolveTargetProjectDir(values["project-dir"], process.cwd());
+
   if (command === "where") {
-    const location = resolveProjectLocation(process.cwd());
+    const location = resolveProjectLocation(targetCwd);
     print({ dbPath: location.dbPath, isGitRepo: location.isGitRepo, gitBranch: location.gitBranch });
     return;
   }
@@ -134,7 +143,7 @@ function main(): void {
     }
     const supersedes =
       values.supersedes?.trim().replace(/^milestone:/, "") || null;
-    const location = resolveProjectLocation(process.cwd());
+    const location = resolveProjectLocation(targetCwd);
     if (!location.isGitRepo) {
       ensureDatabaseIgnored(location.dbPath);
     }
@@ -151,7 +160,7 @@ function main(): void {
       status,
     });
     // Index it now so the next search, from any agent, finds it.
-    syncProjectMemory({ cwd: process.cwd() }, location);
+    syncProjectMemory({ cwd: targetCwd }, location);
     print({
       pinned: true,
       id: note.id,
@@ -162,12 +171,14 @@ function main(): void {
       ...(supersedes ? { supersedes } : {}),
       agent: note.agent,
       timestamp: note.timestamp,
+      dbPath: location.dbPath,
+      isGitRepo: location.isGitRepo,
     });
     return;
   }
   if (command === "sync") {
     const { stats } = syncProjectMemory({
-      cwd: process.cwd(),
+      cwd: targetCwd,
       force: values.force === true,
     });
     print(stats);
@@ -176,7 +187,7 @@ function main(): void {
   if (command === "sql") {
     const sql = args.join(" ").trim();
     if (!sql) fail('sql needs a query, e.g. pi-old-school-memory sql "SELECT kind, COUNT(*) FROM milestones GROUP BY kind"');
-    const { location } = syncProjectMemory({ cwd: process.cwd() });
+    const { location } = syncProjectMemory({ cwd: targetCwd });
     print(runReadOnlySql(location.dbPath, sql, toInt(values["max-rows"], "max-rows") ?? 100));
     return;
   }
@@ -227,7 +238,7 @@ function main(): void {
     readMode = values.mode;
   }
 
-  withSyncedMemoryDb({ cwd: process.cwd() }, (db, location) => {
+  withSyncedMemoryDb({ cwd: targetCwd }, (db, location) => {
     switch (command) {
       case "sessions":
         print(

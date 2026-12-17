@@ -1,5 +1,5 @@
 import { existsSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type {
   ExtensionAPI,
@@ -11,6 +11,9 @@ import {
   readHeadSha,
   resolveProjectLocation,
 } from "./git.ts";
+import { appendNote, NOTE_MILESTONE_PREFIX } from "./notes.ts";
+import { ensureDatabaseIgnored } from "./paths.ts";
+import { resolveTargetProjectDir } from "./project-dir.ts";
 import {
   buildL0PromptContext,
   formatTimelineText,
@@ -22,7 +25,7 @@ import {
   searchMemory,
 } from "./queries.ts";
 import { MEMORY_NOTE_CUSTOM_TYPE, TIMELINE_CUSTOM_TYPE } from "./session-parser.ts";
-import { withSyncedMemoryDb } from "./sync.ts";
+import { syncProjectMemory, withSyncedMemoryDb } from "./sync.ts";
 import {
   isNoteKind,
   NOTE_KINDS,
@@ -230,6 +233,44 @@ export function registerMemoryExtension(
   ): { location: ProjectLocation; stats: SyncStats } =>
     withSyncedDb(ctx, opts, (_db, location, stats) => ({ location, stats }));
 
+  const targetWarning = (
+    location: ProjectLocation,
+    projectDir: string | undefined,
+  ): string | undefined => {
+    if (location.isGitRepo || projectDir?.trim()) return undefined;
+    return `Current directory is not a git repository; using the local fallback database at ${location.dbPath}. Pass project_dir to target a repository's shared memory database.`;
+  };
+
+  const withTargetDb = <T>(
+    ctx: Pick<ExtensionContext, "cwd" | "sessionManager">,
+    projectDir: string | undefined,
+    fn: (db: DatabaseSync, location: ProjectLocation, stats: SyncStats) => T,
+  ): T => {
+    const targetCwd = resolveTargetProjectDir(projectDir, ctx.cwd);
+    if (targetCwd === resolve(ctx.cwd)) {
+      return withSyncedDb(ctx, {}, fn);
+    }
+    // Cross-directory access syncs the target database in isolation: it never
+    // touches session state/L0 and never registers this session's directory in
+    // the target project database.
+    const location = resolveProjectLocation(targetCwd);
+    return withSyncedMemoryDb(
+      {
+        cwd: targetCwd,
+        agentDir: options.agentDir,
+        extraSessionDirs: [],
+      },
+      fn,
+      location,
+    );
+  };
+
+  const syncTargetDb = (
+    ctx: Pick<ExtensionContext, "cwd" | "sessionManager">,
+    projectDir: string | undefined,
+  ): { location: ProjectLocation; stats: SyncStats } =>
+    withTargetDb(ctx, projectDir, (_db, location, stats) => ({ location, stats }));
+
   const ignoreErrors = (fn: () => void): void => {
     try {
       fn();
@@ -389,6 +430,11 @@ export function registerMemoryExtension(
           type: "number",
           description: "Maximum sessions to return (default 20, max 100).",
         },
+        project_dir: {
+          type: "string",
+          description:
+            "Optional target project directory (supports ~ and paths relative to the current directory). Reads and syncs that project's shared memory database without changing this session.",
+        },
       },
       additionalProperties: false,
     }),
@@ -399,12 +445,24 @@ export function registerMemoryExtension(
         since?: string;
         until?: string;
         limit?: number;
+        project_dir?: string;
       };
-      return withSyncedDb(ctx, {}, (db, location) => {
+      return withTargetDb(ctx, p.project_dir, (db, location) => {
         const sessions = listSessions(db, p);
+        const warning = targetWarning(location, p.project_dir);
         return jsonToolResult(
-          { dbPath: location.dbPath, count: sessions.length, sessions },
-          { count: sessions.length, dbPath: location.dbPath },
+          {
+            dbPath: location.dbPath,
+            isGitRepo: location.isGitRepo,
+            ...(warning ? { warning } : {}),
+            count: sessions.length,
+            sessions,
+          },
+          {
+            count: sessions.length,
+            dbPath: location.dbPath,
+            isGitRepo: location.isGitRepo,
+          },
         );
       });
     },
@@ -474,6 +532,11 @@ export function registerMemoryExtension(
           type: "number",
           description: "Maximum hits to return (default 15, max 50).",
         },
+        project_dir: {
+          type: "string",
+          description:
+            "Optional target project directory (supports ~ and paths relative to the current directory). Searches and syncs that project's shared memory database without changing this session.",
+        },
       },
       additionalProperties: false,
     }),
@@ -491,6 +554,7 @@ export function registerMemoryExtension(
         since?: string;
         until?: string;
         limit?: number;
+        project_dir?: string;
       };
       const hasQuery = typeof p.query === "string" && p.query.trim().length > 0;
       const hasQueries =
@@ -502,7 +566,7 @@ export function registerMemoryExtension(
         );
       }
 
-      return withSyncedDb(ctx, {}, (db) => {
+      return withTargetDb(ctx, p.project_dir, (db, location) => {
         const hits = searchMemory(db, {
           query: p.query,
           queries: p.queries,
@@ -517,14 +581,22 @@ export function registerMemoryExtension(
           until: p.until,
           limit: p.limit,
         });
+        const warning = targetWarning(location, p.project_dir);
         return jsonToolResult(
           {
             query: p.query,
             ...(p.queries ? { queries: p.queries } : {}),
+            dbPath: location.dbPath,
+            isGitRepo: location.isGitRepo,
+            ...(warning ? { warning } : {}),
             count: hits.length,
             hits,
           },
-          { count: hits.length },
+          {
+            count: hits.length,
+            dbPath: location.dbPath,
+            isGitRepo: location.isGitRepo,
+          },
         );
       });
     },
@@ -573,6 +645,11 @@ export function registerMemoryExtension(
           description:
             "Include verbatim toolResult outputs instead of compact summaries (default false).",
         },
+        project_dir: {
+          type: "string",
+          description:
+            "Optional target project directory (supports ~ and paths relative to the current directory). Reads and syncs that project's shared memory database without changing this session.",
+        },
       },
       required: ["session_id"],
       additionalProperties: false,
@@ -587,8 +664,9 @@ export function registerMemoryExtension(
         mode?: "window" | "branch";
         include_thinking?: boolean;
         include_raw_tool_output?: boolean;
+        project_dir?: string;
       };
-      return withSyncedDb(ctx, {}, (db) => {
+      return withTargetDb(ctx, p.project_dir, (db, location) => {
         const result = readSessionEntries(db, {
           sessionId: p.session_id,
           entryId: p.entry_id,
@@ -599,13 +677,24 @@ export function registerMemoryExtension(
           includeThinking: p.include_thinking,
           includeRawToolOutput: p.include_raw_tool_output,
         });
-        return jsonToolResult(result, {
-          sessionId: result.sessionId,
-          returned: result.entries.length,
-          totalEntries: result.totalEntries,
-          range: result.range,
-          truncated: result.truncated,
-        });
+        const warning = targetWarning(location, p.project_dir);
+        return jsonToolResult(
+          {
+            ...result,
+            dbPath: location.dbPath,
+            isGitRepo: location.isGitRepo,
+            ...(warning ? { warning } : {}),
+          },
+          {
+            sessionId: result.sessionId,
+            returned: result.entries.length,
+            totalEntries: result.totalEntries,
+            range: result.range,
+            truncated: result.truncated,
+            dbPath: location.dbPath,
+            isGitRepo: location.isGitRepo,
+          },
+        );
       });
     },
   });
@@ -625,21 +714,39 @@ export function registerMemoryExtension(
           type: "number",
           description: "Maximum rows to return (default 100, max 500).",
         },
+        project_dir: {
+          type: "string",
+          description:
+            "Optional target project directory (supports ~ and paths relative to the current directory). Queries and syncs that project's shared memory database without changing this session.",
+        },
       },
       required: ["sql"],
       additionalProperties: false,
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const p = (params ?? {}) as { sql: string; max_rows?: number };
-      const { location } = ensureSynced(ctx);
+      const p = (params ?? {}) as {
+        sql: string;
+        max_rows?: number;
+        project_dir?: string;
+      };
+      const { location } = syncTargetDb(ctx, p.project_dir);
       const result = runReadOnlySql(location.dbPath, p.sql, p.max_rows ?? 100);
+      const warning = targetWarning(location, p.project_dir);
       return jsonToolResult(
         {
           rowCount: result.rows.length,
           truncated: result.truncated,
           rows: result.rows,
+          dbPath: location.dbPath,
+          isGitRepo: location.isGitRepo,
+          ...(warning ? { warning } : {}),
         },
-        { rowCount: result.rows.length, truncated: result.truncated },
+        {
+          rowCount: result.rows.length,
+          truncated: result.truncated,
+          dbPath: location.dbPath,
+          isGitRepo: location.isGitRepo,
+        },
       );
     },
   });
@@ -677,6 +784,16 @@ export function registerMemoryExtension(
           description:
             "Lifecycle status of this note (default 'active'). Use 'resolved' for closed issues or dead-ends.",
         },
+        project_dir: {
+          type: "string",
+          description:
+            "Optional target project directory (supports ~ and paths relative to the current directory). Writes cross-project notes to that project's shared memory database without changing this session.",
+        },
+        agent: {
+          type: "string",
+          description:
+            "Optional author name for cross-project note writes (defaults to PI_MEMORY_AGENT or 'pi'). Same-database pins keep recording the Pi session note as before.",
+        },
       },
       required: ["text"],
       additionalProperties: false,
@@ -688,6 +805,8 @@ export function registerMemoryExtension(
         files?: string[];
         supersedes?: string;
         status?: "active" | "resolved";
+        project_dir?: string;
+        agent?: string;
       };
       const kind: NoteKind = p.kind ?? "decision";
       const text = p.text.trim();
@@ -702,12 +821,79 @@ export function registerMemoryExtension(
         throw new Error("Note status must be 'active' or 'resolved'.");
       }
 
-      const { sessionId, entryId, commitSha, status, supersedes, pinned } =
-        pinNote(ctx, kind, text, {
-          files: p.files ?? [],
-          supersedes: p.supersedes,
-          status: p.status,
-        });
+      const targetCwd = resolveTargetProjectDir(p.project_dir, ctx.cwd);
+      const targetLocation = resolveProjectLocation(targetCwd);
+      const currentDbPath = resolveProjectLocation(ctx.cwd).dbPath;
+      const warning = targetWarning(targetLocation, p.project_dir);
+      const base = {
+        dbPath: targetLocation.dbPath,
+        isGitRepo: targetLocation.isGitRepo,
+        ...(warning ? { warning } : {}),
+      };
+
+      if (targetLocation.dbPath === currentDbPath) {
+        const { sessionId, entryId, commitSha, status, supersedes, pinned } =
+          pinNote(ctx, kind, text, {
+            files: p.files ?? [],
+            supersedes: p.supersedes,
+            status: p.status,
+          });
+        return jsonToolResult(
+          {
+            pinned: true,
+            kind,
+            status,
+            commitSha,
+            ...(supersedes ? { supersedes } : {}),
+            sessionId,
+            entryId,
+            milestoneId: pinned.milestoneId,
+            timestamp: pinned.timestamp,
+            ...base,
+          },
+          {
+            kind,
+            status,
+            milestoneId: pinned.milestoneId,
+            dbPath: base.dbPath,
+            isGitRepo: base.isGitRepo,
+          },
+        );
+      }
+
+      // Cross-database pin: persist to the target project's notes log (the same
+      // source of truth non-Pi agents use), never to this session's JSONL or
+      // worktrees table.
+      if (!targetLocation.isGitRepo) {
+        ensureDatabaseIgnored(targetLocation.dbPath);
+      }
+      const agent = p.agent?.trim() || process.env.PI_MEMORY_AGENT || "pi";
+      const supersedes =
+        p.supersedes?.trim().replace(/^milestone:/, "") || null;
+      const commitSha = targetLocation.isGitRepo
+        ? readHeadSha(targetLocation.cwd)
+        : null;
+      const note = appendNote(targetLocation.dbPath, {
+        kind,
+        text,
+        agent,
+        gitBranch: targetLocation.gitBranch,
+        cwd: targetLocation.cwd,
+        files: p.files ?? [],
+        commitSha,
+        ...(supersedes ? { supersedes } : {}),
+        status: p.status ?? "active",
+      });
+      syncProjectMemory(
+        {
+          cwd: targetLocation.cwd,
+          agentDir: options.agentDir,
+          extraSessionDirs: [],
+        },
+        targetLocation,
+      );
+      const milestoneId = `${NOTE_MILESTONE_PREFIX}${note.id}`;
+      const status = p.status ?? "active";
       return jsonToolResult(
         {
           pinned: true,
@@ -715,12 +901,20 @@ export function registerMemoryExtension(
           status,
           commitSha,
           ...(supersedes ? { supersedes } : {}),
-          sessionId,
-          entryId,
-          milestoneId: pinned.milestoneId,
-          timestamp: pinned.timestamp,
+          agent: note.agent,
+          sessionId: null,
+          entryId: null,
+          milestoneId,
+          timestamp: note.timestamp,
+          ...base,
         },
-        { kind, status, milestoneId: pinned.milestoneId },
+        {
+          kind,
+          status,
+          milestoneId,
+          dbPath: base.dbPath,
+          isGitRepo: base.isGitRepo,
+        },
       );
     },
   });
