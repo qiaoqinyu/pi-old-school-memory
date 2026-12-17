@@ -13,7 +13,7 @@ Timestamps are stored as UTC ISO-8601 across sessions, entries and Git commits, 
 
 Session logs are append-only, so the index follows the same rule. Tail sync verifies head/tail entry hashes and reads only newly appended bytes `[synced_byte_offset, fileSize)`; a rewritten or truncated log falls back to a full rebuild, and `/memory-sync` forces one. The index is refreshed when a tool or slash command reads it, not on every turn.
 
-`/timeline` custom messages stay in the lossless session log and remain readable with `memory_read`, but they are not indexed into dialogue FTS. To clear `/timeline` messages indexed by older versions and compact the database, run `/memory-sync` or `pi-memory sync --force` while the project memory is idle.
+`/timeline` custom messages stay in the lossless session log and remain readable with `memory_read`, but they are not indexed into dialogue FTS. To clear `/timeline` messages indexed by older versions and compact the database, run `/memory-sync` or `pi-old-school-memory sync --force` while the project memory is idle.
 - **L0 (Minimal Hot Cache)**: A compact, session-stable `<project_memory>` suffix appended via `before_agent_start` (preserving KV / Prompt Cache) with counts, branch-aware recent sessions (prioritizing the current branch), and active pinned notes (prioritizing `decision`/`deadend`, excluding `superseded`/`resolved`, and flagging code-drift staleness when later commits modify cited files).
 
 ### Storage Location (Multi-Worktree Friendly)
@@ -46,16 +46,16 @@ This is handled automatically. Before each scan, the sync looks for `.pi/old-sch
 
 ## Command Line (any agent)
 
-Agents that are not Pi, such as agy or Claude Code, use the same database through `bin/pi-memory.ts`. Run it from anywhere inside the project; it finds the database the same way the extension does and syncs before every command. Read commands print JSON.
+Agents that are not Pi, such as agy or Claude Code, use the same database through `bin/pi-old-school-memory.ts`. Run it from anywhere inside the project; it finds the database the same way the extension does and syncs before every command. Read commands print JSON.
 
 ```bash
-pi-memory search "<query>" [--queries "q1|q2"] [--scope note] [--branch B] [--file F] [--include-thinking] [--active-only] [--active-notes-only]
-pi-memory sessions | read <session-id> --entry <id> [--raw] | timeline | sql "<SELECT ...>" | schema
-pi-memory pin decision "<conclusion and why>" --agent <name> [--files a,b] [--supersedes <id>] [--status active|resolved]
-pi-memory sync [--force]
+pi-old-school-memory search "<query>" [--queries "q1|q2"] [--scope note] [--branch B] [--file F] [--include-thinking] [--active-only] [--active-notes-only]
+pi-old-school-memory sessions | read <session-id> --entry <id> [--raw] | timeline | sql "<SELECT ...>" | schema
+pi-old-school-memory pin decision "<conclusion and why>" --agent <name> [--files a,b] [--supersedes <id>] [--status active|resolved]
+pi-old-school-memory sync [--force]
 ```
 
-`pi-memory` on `PATH` is a two-line shell wrapper that runs `node bin/pi-memory.ts`. Notes pinned from the command line are appended to `<database>.notes.jsonl` next to the database. That log, like Pi's session logs, is the source of truth: the index can be deleted and rebuilt without losing a note. Notes are append-only.
+`pi-old-school-memory` on `PATH` is a two-line shell wrapper that runs `node bin/pi-old-school-memory.ts`. Notes pinned from the command line are appended to `<database>.notes.jsonl` next to the database. That log, like Pi's session logs, is the source of truth: the index can be deleted and rebuilt without losing a note. Notes are append-only.
 
 ## Slash Commands
 
@@ -80,11 +80,11 @@ Or from a local checkout, by path in `~/.pi/agent/settings.json`:
 }
 ```
 
-To give other agents the `pi-memory` command, put a wrapper on `PATH`:
+To give other agents the `pi-old-school-memory` command, put a wrapper on `PATH`:
 
 ```sh
 #!/bin/sh
-exec node /path/to/pi-old-school-memory/bin/pi-memory.ts "$@"
+exec node /path/to/pi-old-school-memory/bin/pi-old-school-memory.ts "$@"
 ```
 
 ## Development & Tests

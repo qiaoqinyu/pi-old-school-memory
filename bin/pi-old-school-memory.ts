@@ -4,7 +4,7 @@
  * Claude Code, scripts). It opens the same database the Pi extension uses, found
  * from the current directory, and syncs it before every command.
  *
- *   pi-memory <command> [options]
+ *   pi-old-school-memory <command> [options]
  *
  * Read results are JSON on stdout; errors go to stderr with exit code 1.
  */
@@ -30,9 +30,9 @@ import {
   type SearchScope,
 } from "../src/types.ts";
 
-const USAGE = `pi-memory: search and write the shared project memory of Pi sessions, agent notes and git history.
+const USAGE = `pi-old-school-memory: search and write the shared project memory of Pi sessions, agent notes and git history.
 
-Usage: pi-memory <command> [options]
+Usage: pi-old-school-memory <command> [options]
 
 Read
   where                                  print the database path for this directory
@@ -43,7 +43,7 @@ Read
                     scope: all|dialogue|thinking|tool|summary|note|git
   read <session-id> [--entry ID] [--from N] [--to N] [--window N]
                     [--mode window|branch] [--thinking] [--raw]
-  sql "<SELECT ...>" [--max-rows N]      read-only; run "pi-memory schema" for tables
+  sql "<SELECT ...>" [--max-rows N]      read-only; run "pi-old-school-memory schema" for tables
   schema                                 print the table layout
   timeline [--limit N] [--no-git] [--branch B]
 
@@ -56,7 +56,7 @@ Write
 Dates accept ISO timestamps or YYYY-MM-DD; a date-only --until covers that day.`;
 
 function fail(message: string): never {
-  process.stderr.write(`pi-memory: ${message}\n`);
+  process.stderr.write(`pi-old-school-memory: ${message}\n`);
   process.exit(1);
 }
 
@@ -175,7 +175,7 @@ function main(): void {
   }
   if (command === "sql") {
     const sql = args.join(" ").trim();
-    if (!sql) fail('sql needs a query, e.g. pi-memory sql "SELECT kind, COUNT(*) FROM milestones GROUP BY kind"');
+    if (!sql) fail('sql needs a query, e.g. pi-old-school-memory sql "SELECT kind, COUNT(*) FROM milestones GROUP BY kind"');
     const { location } = syncProjectMemory({ cwd: process.cwd() });
     print(runReadOnlySql(location.dbPath, sql, toInt(values["max-rows"], "max-rows") ?? 100));
     return;
@@ -187,7 +187,7 @@ function main(): void {
     command !== "read" &&
     command !== "timeline"
   ) {
-    fail(`unknown command "${command}". Run pi-memory --help.`);
+    fail(`unknown command "${command}". Run pi-old-school-memory --help.`);
   }
 
   let searchQuery = "";
@@ -220,7 +220,7 @@ function main(): void {
 
   let readMode: "window" | "branch" | undefined;
   if (command === "read") {
-    if (!args[0]) fail("read needs a session id (from `pi-memory sessions` or `search`)");
+    if (!args[0]) fail("read needs a session id (from `pi-old-school-memory sessions` or `search`)");
     if (values.mode !== undefined && values.mode !== "window" && values.mode !== "branch") {
       fail("--mode expects window or branch");
     }

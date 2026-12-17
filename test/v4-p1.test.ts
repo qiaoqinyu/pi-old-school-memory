@@ -24,7 +24,7 @@ import {
 } from "../src/queries.ts";
 import { syncProjectMemory } from "../src/sync.ts";
 
-const CLI = new URL("../bin/pi-memory.ts", import.meta.url).pathname;
+const CLI = new URL("../bin/pi-old-school-memory.ts", import.meta.url).pathname;
 
 function line(obj: unknown): string {
   return JSON.stringify(obj) + "\n";
@@ -177,7 +177,7 @@ test("in-place v3 -> v4 schema migration preserves sessions, entries, milestones
   assert.equal(hits[0]!.status, "active");
 });
 
-test("memory_pin and pi-memory pin supersession reconciles across sync and force rebuild, ranks active above superseded, and filters activeNotesOnly", async (t) => {
+test("memory_pin and pi-old-school-memory pin supersession reconciles across sync and force rebuild, ranks active above superseded, and filters activeNotesOnly", async (t) => {
   const { cwd, agentDir, git, cliJson } = makeSandbox(t, "pi-mem-v4-super-");
   git(["init", "-q", "-b", "main"]);
   writeFileSync(join(cwd, "cache.ts"), "export const v = 1;\n");

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { getPiSessionDir } from "../src/paths.ts";
 
-const CLI = new URL("../bin/pi-memory.ts", import.meta.url).pathname;
+const CLI = new URL("../bin/pi-old-school-memory.ts", import.meta.url).pathname;
 
 function sandbox(t: TestContext) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-cli-")));

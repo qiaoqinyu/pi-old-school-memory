@@ -25,7 +25,7 @@ import {
 import { MEMORY_NOTE_CUSTOM_TYPE } from "../src/session-parser.ts";
 import { syncProjectMemory } from "../src/sync.ts";
 
-const CLI = new URL("../bin/pi-memory.ts", import.meta.url).pathname;
+const CLI = new URL("../bin/pi-old-school-memory.ts", import.meta.url).pathname;
 
 const gitEnv = {
   ...process.env,

@@ -28,7 +28,7 @@
     "test": "node --test test/*.test.ts"
   },
   "bin": {
-    "pi-memory": "./bin/pi-memory.ts"
+    "pi-old-school-memory": "./bin/pi-old-school-memory.ts"
   },
   "repository": {
     "type": "git",
