@@ -40,9 +40,12 @@ import { syncProjectMemory, withSyncedMemoryDb } from "../src/sync.ts";
 import {
   isNoteKind,
   isSearchScope,
+  isSessionSource,
   SEARCH_SCOPES,
+  SESSION_SOURCES,
   type NoteStatus,
   type SearchScope,
+  type SessionSource,
 } from "../src/types.ts";
 
 const USAGE = `pi-old-school-memory: search and write the shared project memory of Pi sessions, agent notes and git history.
@@ -56,13 +59,15 @@ Global options
 
 Read
   where                                  print the database path for this directory
-  sessions [--branch B] [--file F] [--since D] [--until D] [--limit N]
+  sessions [--branch B] [--file F] [--since D] [--until D] [--source S] [--limit N]
   search <query...> [--queries "q1|q2"] [--q Q ...] [--scope S] [--session ID]
-                    [--branch B] [--file F] [--since D] [--until D]
+                    [--branch B] [--file F] [--since D] [--until D] [--source S]
                     [--include-thinking] [--active-only] [--active-notes-only] [--limit N]
                     scope: all|dialogue|thinking|tool|summary|note|git
+                    source: pi|agy|codex
   read <session-id> [--entry ID] [--from N] [--to N] [--window N]
                     [--mode window|branch] [--thinking] [--raw]
+                    [--raw-offset N] [--raw-limit N]
   sql "<SELECT ...>" [--max-rows N]      read-only; run "pi-old-school-memory schema" for tables
   schema                                 print the table layout
   timeline [--limit N] [--no-git] [--branch B]
@@ -322,7 +327,8 @@ function runHook(rawArgs: string[] = process.argv.slice(2)): void {
     const versionRow = db.prepare("PRAGMA user_version").get() as
       | { user_version?: number }
       | undefined;
-    if ((versionRow?.user_version ?? 0) !== SCHEMA_VERSION) {
+    const dbVersion = versionRow?.user_version ?? 0;
+    if (dbVersion !== 4 && dbVersion !== SCHEMA_VERSION) {
       emitHookSkip(client);
       return;
     }
@@ -408,6 +414,9 @@ function main(): void {
       "exclude-session": { type: "string", multiple: true },
       "no-workspace": { type: "boolean" },
       hook: { type: "boolean" },
+      source: { type: "string" },
+      "raw-offset": { type: "string" },
+      "raw-limit": { type: "string" },
       "project-dir": { type: "string", short: "C" },
       help: { type: "boolean", short: "h" },
     },
@@ -573,6 +582,17 @@ function main(): void {
     }
   }
 
+  let sourceFilter: SessionSource | undefined;
+  if (
+    (command === "sessions" || command === "search") &&
+    values.source !== undefined
+  ) {
+    if (!isSessionSource(values.source)) {
+      fail(`--source expects one of: ${SESSION_SOURCES.join(", ")}`);
+    }
+    sourceFilter = values.source;
+  }
+
   let readMode: "window" | "branch" | undefined;
   if (command === "read") {
     if (!args[0]) fail("read needs a session id (from `pi-old-school-memory sessions` or `search`)");
@@ -591,6 +611,7 @@ function main(): void {
             file: values.file,
             since: values.since,
             until: values.until,
+            source: sourceFilter,
             limit: toInt(values.limit, "limit"),
           }),
         );
@@ -604,6 +625,7 @@ function main(): void {
             branch: values.branch,
             file: values.file,
             sessionId: values.session,
+            source: sourceFilter,
             since: values.since,
             until: values.until,
             includeThinking: values["include-thinking"] === true,
@@ -624,6 +646,8 @@ function main(): void {
             mode: readMode,
             includeThinking: values.thinking === true,
             includeRawToolOutput: values.raw === true,
+            rawCharOffset: toInt(values["raw-offset"], "raw-offset"),
+            rawCharLimit: toInt(values["raw-limit"], "raw-limit"),
           }),
         );
         return;

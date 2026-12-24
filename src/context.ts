@@ -102,6 +102,7 @@ const CLIENT_COMMANDS: Record<MemoryClient, ClientCommands> = {
 
 interface L0SessionRow {
   session_id: string;
+  source: string;
   git_branch: string | null;
   session_name: string | null;
   started_at: string | null;
@@ -109,15 +110,25 @@ interface L0SessionRow {
   turn_count: number;
 }
 
+function sessionsHasColumn(db: DatabaseSync, column: string): boolean {
+  const rows = db
+    .prepare("PRAGMA table_info(sessions)")
+    .all() as Array<{ name: string }>;
+  return rows.some((row) => row.name === column);
+}
+
 function selectL0RecentSessions(
   db: DatabaseSync,
   gitBranch: string | null,
 ): L0SessionRow[] {
   const totalLimit = 5;
+  const sourceExpr = sessionsHasColumn(db, "source")
+    ? "source"
+    : "'pi' AS source";
   if (!gitBranch) {
     return db
       .prepare(
-        `SELECT session_id, git_branch, session_name, started_at, ended_at, turn_count
+        `SELECT session_id, ${sourceExpr}, git_branch, session_name, started_at, ended_at, turn_count
          FROM sessions
          ORDER BY COALESCE(ended_at, started_at) DESC
          LIMIT ?`,
@@ -127,7 +138,7 @@ function selectL0RecentSessions(
 
   const branchRows = db
     .prepare(
-      `SELECT session_id, git_branch, session_name, started_at, ended_at, turn_count
+      `SELECT session_id, ${sourceExpr}, git_branch, session_name, started_at, ended_at, turn_count
        FROM sessions
        WHERE git_branch = ?
        ORDER BY COALESCE(ended_at, started_at) DESC
@@ -142,7 +153,7 @@ function selectL0RecentSessions(
   if (remaining > 0) {
     const otherRows = db
       .prepare(
-        `SELECT session_id, git_branch, session_name, started_at, ended_at, turn_count
+        `SELECT session_id, ${sourceExpr}, git_branch, session_name, started_at, ended_at, turn_count
          FROM sessions
          WHERE git_branch IS NULL OR git_branch != ?
          ORDER BY COALESCE(ended_at, started_at) DESC
@@ -160,7 +171,7 @@ function selectL0RecentSessions(
   if (result.length < totalLimit) {
     const fallbackRows = db
       .prepare(
-        `SELECT session_id, git_branch, session_name, started_at, ended_at, turn_count
+        `SELECT session_id, ${sourceExpr}, git_branch, session_name, started_at, ended_at, turn_count
          FROM sessions
          ORDER BY COALESCE(ended_at, started_at) DESC
          LIMIT ?`,
@@ -252,13 +263,17 @@ export function buildL0PromptContext(
   const sessionLines = recentSessions.map((s) => {
     const date = safeDate(s.started_at ?? s.ended_at);
     const sessionId = safeField(s.session_id) || "(unknown)";
+    const sourceTag =
+      s.source && s.source !== "pi" && safeField(s.source)
+        ? ` [${safeField(s.source)}]`
+        : "";
     const branch = s.git_branch ? safeField(s.git_branch, 80) : "";
     const br = branch ? ` [${branch}]` : "";
     const name = sanitizeL0Text(s.session_name, 100);
     const topic = name.redacted
       ? "(redacted)"
       : (name.text ?? "(untitled)");
-    return `- ${date} ${sessionId}${br} (${s.turn_count} turns): ${topic}`;
+    return `- ${date} ${sessionId}${sourceTag}${br} (${s.turn_count} turns): ${topic}`;
   });
 
   const noteLines = recentNotes.map((n) => {

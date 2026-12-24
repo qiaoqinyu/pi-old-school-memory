@@ -20,6 +20,15 @@ import {
   readGitCommits,
   resolveProjectLocation,
 } from "./git.ts";
+import {
+  discoverAgySessions,
+  discoverCodexSessions,
+  parseAgyTranscriptFile,
+  parseCodexRolloutFile,
+  resolveAgyDir,
+  resolveCodexDir,
+} from "./adapters/index.ts";
+import type { ExternalDiscoveryResult } from "./adapters/types.ts";
 import { findLegacyDatabases, importLegacyDatabases } from "./legacy.ts";
 import {
   ingestNoteLogs,
@@ -46,12 +55,16 @@ import {
   type ParsedSessionEntry,
   type ParsedSessionFile,
   type ProjectLocation,
+  type SessionSource,
   type SyncStats,
+  type ExternalSourceSyncSummary,
 } from "./types.ts";
 
 export interface SyncOptions {
   cwd: string;
   agentDir?: string;
+  agyDir?: string | null;
+  codexDir?: string | null;
   /** Additional session directories to scan (e.g., current sessionManager.getSessionDir()) */
   extraSessionDirs?: Array<{ cwd: string; sessionDir: string }>;
   force?: boolean;
@@ -158,6 +171,7 @@ function writeEntry(
   if (
     !entry.skipDialogueFts &&
     entry.textContent.trim().length > 0 &&
+    !(entry.role === "user" && !isSubstantiveUser) &&
     (entry.role === "user" ||
       entry.role === "assistant" ||
       entry.role === "custom")
@@ -620,6 +634,8 @@ function forEachChunk<T>(items: T[], fn: (chunk: T[]) => void): void {
 
 interface ExistingSessionInfo {
   sessionId: string;
+  source: SessionSource;
+  isSubagent: boolean;
   gitBranch: string | null;
   sessionName: string | null;
   startedAt: string | null;
@@ -1228,6 +1244,7 @@ type PendingSessionWrite =
       branchGuess: string | null;
       mtimeMs: number;
       fileSize: number;
+      alreadyCleared?: boolean;
     }
   | {
       kind: "tail";
@@ -1359,13 +1376,15 @@ function syncProjectMemoryOnDb(
   const existingSessions = new Map<string, ExistingSessionInfo>();
   for (const row of db
     .prepare(
-      `SELECT session_id, file_path, git_branch, session_name, started_at, ended_at,
+      `SELECT session_id, source, is_subagent, file_path, git_branch, session_name, started_at, ended_at,
               entry_count, turn_count, branch_count, first_user_msg, touched_files_json,
               file_mtime_ms, file_size, synced_byte_offset, first_entry_hash, last_entry_hash
        FROM sessions`,
     )
     .all() as Array<{
     session_id: string;
+    source: string;
+    is_subagent: number;
     file_path: string;
     git_branch: string | null;
     session_name: string | null;
@@ -1384,6 +1403,9 @@ function syncProjectMemoryOnDb(
   }>) {
     existingSessions.set(row.file_path, {
       sessionId: row.session_id,
+      source:
+        row.source === "agy" || row.source === "codex" ? row.source : "pi",
+      isSubagent: row.is_subagent === 1,
       gitBranch: row.git_branch,
       sessionName: row.session_name,
       startedAt: row.started_at,
@@ -1401,6 +1423,50 @@ function syncProjectMemoryOnDb(
     });
   }
 
+  const emptyExternalSummary = (
+    incomplete = false,
+  ): ExternalSourceSyncSummary => ({
+    discovered: 0,
+    matched: 0,
+    indexed: 0,
+    skipped: 0,
+    metadataOnly: 0,
+    incomplete,
+  });
+  const agyDir = resolveAgyDir(options.agyDir);
+  const codexDir = resolveCodexDir(options.codexDir);
+  const discoverSafely = (
+    fn: () => ExternalDiscoveryResult,
+  ): ExternalDiscoveryResult => {
+    try {
+      return fn();
+    } catch {
+      return { sessions: [], summary: emptyExternalSummary(true) };
+    }
+  };
+  const agyDiscovery = discoverSafely(() => discoverAgySessions(location, agyDir));
+  const codexDiscovery = discoverSafely(() =>
+    discoverCodexSessions(location, codexDir),
+  );
+  const agySummary: ExternalSourceSyncSummary = {
+    ...agyDiscovery.summary,
+    indexed: 0,
+  };
+  const codexSummary: ExternalSourceSyncSummary = {
+    ...codexDiscovery.summary,
+    indexed: 0,
+  };
+  const enabledSources = new Set<SessionSource>(["pi"]);
+  if (agyDir) enabledSources.add("agy");
+  if (codexDir) enabledSources.add("codex");
+  const incompleteSources = new Set<SessionSource>();
+  if (agySummary.incomplete) incompleteSources.add("agy");
+  if (codexSummary.incomplete) incompleteSources.add("codex");
+  const deletableSources = Array.from(enabledSources).filter(
+    (source) => !incompleteSources.has(source),
+  );
+  const deletableSql = deletableSources.map(() => "?").join(", ");
+
   const forceIndexedMilestoneIds = new Set<string>();
   if (force) {
     runInTransaction(db, () => {
@@ -1411,23 +1477,40 @@ function syncProjectMemoryOnDb(
       }
       for (const row of db
         .prepare(
-          "SELECT milestone_id FROM milestones WHERE session_id IS NOT NULL AND milestone_id NOT LIKE 'pin:%'",
+          `SELECT milestone_id FROM milestones
+           WHERE session_id IS NOT NULL
+             AND milestone_id NOT LIKE 'pin:%'
+             AND session_id IN (SELECT session_id FROM sessions WHERE source IN (${deletableSql}))`,
         )
-        .all() as Array<{ milestone_id: string }>) {
+        .all(...deletableSources) as Array<{ milestone_id: string }>) {
         forceIndexedMilestoneIds.add(row.milestone_id);
       }
       supersessionCtx.pinIdMap.clear();
       supersessionCtx.supersedesAliases.clear();
       db.prepare("DELETE FROM meta WHERE key = ?").run(PIN_ID_MAP_META_KEY);
-      db.exec("DELETE FROM entries;");
-      db.exec("DELETE FROM sessions;");
-      db.exec(
-        "DELETE FROM milestones WHERE session_id IS NOT NULL AND milestone_id NOT LIKE 'pin:%';",
-      );
       deleteFtsByWhere(
         db,
-        "((scope IN ('dialogue', 'thinking', 'tool', 'summary') OR (scope = 'note' AND session_id != '')) AND doc_id NOT LIKE 'milestone:pin:%')",
+        `((scope IN ('dialogue', 'thinking', 'tool', 'summary') OR (scope = 'note' AND session_id != ''))
+          AND doc_id NOT LIKE 'milestone:pin:%'
+          AND session_id IN (SELECT session_id FROM sessions WHERE source IN (${deletableSql})))`,
+        deletableSources,
       );
+      db
+        .prepare(
+          `DELETE FROM entries WHERE session_id IN (SELECT session_id FROM sessions WHERE source IN (${deletableSql}))`,
+        )
+        .run(...deletableSources);
+      db
+        .prepare(
+          `DELETE FROM milestones
+           WHERE session_id IS NOT NULL
+             AND milestone_id NOT LIKE 'pin:%'
+             AND session_id IN (SELECT session_id FROM sessions WHERE source IN (${deletableSql}))`,
+        )
+        .run(...deletableSources);
+      db
+        .prepare(`DELETE FROM sessions WHERE source IN (${deletableSql})`)
+        .run(...deletableSources);
       restoreOrphanedSupersessionTargets(
         db,
         stmts,
@@ -1469,7 +1552,7 @@ function syncProjectMemoryOnDb(
             item.mtimeMs,
             item.fileSize,
             nowIso,
-            force,
+            item.alreadyCleared ?? force,
             supersessionCtx,
             forceIndexedMilestoneIds,
           );
@@ -1560,12 +1643,95 @@ function syncProjectMemoryOnDb(
   }
   flushWrites();
 
+  // Index external clients (Agy + Codex) after Pi worktree scanning.
+  const indexExternal = (
+    source: Exclude<SessionSource, "pi">,
+    discovery: ExternalDiscoveryResult,
+    summary: ExternalSourceSyncSummary,
+  ): void => {
+    const isDeletable = force && deletableSources.includes(source);
+    for (const candidate of discovery.sessions) {
+      let stat;
+      try {
+        stat = statSync(candidate.filePath);
+      } catch {
+        summary.skipped++;
+        continue;
+      }
+      const existingRow = db
+        .prepare("SELECT source FROM sessions WHERE session_id = ?")
+        .get(candidate.sessionId) as { source: string } | undefined;
+      if (existingRow && existingRow.source !== candidate.source) {
+        process.stderr.write(
+          `pi-old-school-memory: skipping ${candidate.source} session ${candidate.sessionId}: session_id already belongs to source ${existingRow.source}
+`,
+        );
+        summary.skipped++;
+        continue;
+      }
+      seenFilePaths.add(candidate.filePath);
+      try {
+        const parsed =
+          candidate.source === "agy"
+            ? parseAgyTranscriptFile(
+                candidate,
+                candidate.gitBranch ?? location.gitBranch,
+              )
+            : parseCodexRolloutFile(candidate);
+        pendingWrites.push({
+          kind: "full",
+          parsed,
+          existing: existingSessions.get(candidate.filePath),
+          branchGuess: candidate.gitBranch ?? location.gitBranch,
+          mtimeMs: stat.mtimeMs,
+          fileSize: stat.size,
+          alreadyCleared: isDeletable,
+        });
+        summary.indexed++;
+        sessionsSynced++;
+        if (pendingWrites.length >= SESSION_BATCH_SIZE) flushWrites();
+      } catch (error) {
+        summary.incomplete = true;
+        incompleteSources.add(source);
+        summary.skipped++;
+        process.stderr.write(
+          `pi-old-school-memory: failed to index ${candidate.source} session ${candidate.sessionId}: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+    }
+    flushWrites();
+  };
+
+  indexExternal("agy", agyDiscovery, agySummary);
+  indexExternal("codex", codexDiscovery, codexSummary);
+
   // Remove sessions whose source JSONL file was deleted from disk
+  const currentSessionRows = new Map<
+    string,
+    { filePath: string; source: string }
+  >();
+  for (const row of db
+    .prepare("SELECT session_id, source, file_path FROM sessions")
+    .all() as Array<{ session_id: string; source: string; file_path: string }>) {
+    currentSessionRows.set(row.session_id, {
+      filePath: row.file_path,
+      source: row.source,
+    });
+  }
   const removedIds: string[] = [];
   for (const [filePath, info] of existingSessions.entries()) {
-    if (!seenFilePaths.has(filePath) && !existsSync(filePath)) {
-      removedIds.push(info.sessionId);
+    if (info.source !== "pi") {
+      if (
+        !enabledSources.has(info.source) ||
+        incompleteSources.has(info.source)
+      ) {
+        continue;
+      }
     }
+    if (seenFilePaths.has(filePath) || existsSync(filePath)) continue;
+    const current = currentSessionRows.get(info.sessionId);
+    if (!current || current.filePath !== filePath) continue;
+    removedIds.push(info.sessionId);
   }
   sessionsRemoved = removedIds.length;
   if (!force && removedIds.length > 0) {
@@ -1645,6 +1811,10 @@ function syncProjectMemoryOnDb(
     totalMilestones: counts.total_milestones,
     totalGitCommits: counts.total_git_commits,
     durationMs: Date.now() - start,
+    externalSources: {
+      agy: agySummary,
+      codex: codexSummary,
+    },
   };
 }
 

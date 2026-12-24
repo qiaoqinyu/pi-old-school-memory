@@ -31,10 +31,12 @@ import {
   isNoteKind,
   NOTE_KINDS,
   SEARCH_SCOPES,
+  SESSION_SOURCES,
   type NoteKind,
   type NoteStatus,
   type ProjectLocation,
   type SearchScope,
+  type SessionSource,
   type SyncStats,
 } from "./types.ts";
 
@@ -433,6 +435,11 @@ export function registerMemoryExtension(
           type: "number",
           description: "Maximum sessions to return (default 20, max 100).",
         },
+        source: {
+          type: "string",
+          enum: [...SESSION_SOURCES],
+          description: "Optional client source filter: pi, agy, or codex.",
+        },
         project_dir: {
           type: "string",
           description:
@@ -448,6 +455,7 @@ export function registerMemoryExtension(
         since?: string;
         until?: string;
         limit?: number;
+        source?: SessionSource;
         project_dir?: string;
       };
       return withTargetDb(ctx, p.project_dir, (db, location) => {
@@ -523,6 +531,11 @@ export function registerMemoryExtension(
           type: "string",
           description: "Optional session_id to restrict search to one session.",
         },
+        source: {
+          type: "string",
+          enum: [...SESSION_SOURCES],
+          description: "Optional client source filter: pi, agy, or codex.",
+        },
         since: {
           type: "string",
           description: "Optional ISO date/timestamp lower bound.",
@@ -554,6 +567,7 @@ export function registerMemoryExtension(
         include_abandoned_branches?: boolean;
         active_notes_only?: boolean;
         session_id?: string;
+        source?: SessionSource;
         since?: string;
         until?: string;
         limit?: number;
@@ -580,6 +594,7 @@ export function registerMemoryExtension(
           includeAbandonedBranches: p.include_abandoned_branches,
           activeNotesOnly: p.active_notes_only,
           sessionId: p.session_id,
+          source: p.source,
           since: p.since,
           until: p.until,
           limit: p.limit,
@@ -609,7 +624,7 @@ export function registerMemoryExtension(
     name: "memory_read",
     label: "Memory: Read Session",
     description:
-      "Read verbatim entries from a specific Pi session around an `entry_id` or `from_seq`..`to_seq` range. Supports `mode='window'` (chronological neighbors) or `mode='branch'` (walk parentId chain to inspect an exact active or abandoned branch).",
+      "Read verbatim entries from a session (Pi, Agy, or Codex) around an `entry_id` or `from_seq`..`to_seq` range. Supports `mode='window'` (chronological neighbors) or `mode='branch'` (walk parentId chain to inspect an exact active or abandoned branch), plus paginated raw tool output via raw_char_offset/raw_char_limit.",
     parameters: toolParameters({
       type: "object",
       properties: {
@@ -648,6 +663,14 @@ export function registerMemoryExtension(
           description:
             "Include verbatim toolResult outputs instead of compact summaries (default false).",
         },
+        raw_char_offset: {
+          type: "number",
+          description: "Character offset for paginated raw tool output (default 0).",
+        },
+        raw_char_limit: {
+          type: "number",
+          description: "Maximum raw characters returned per page (default 4000, max 32000).",
+        },
         project_dir: {
           type: "string",
           description:
@@ -667,6 +690,8 @@ export function registerMemoryExtension(
         mode?: "window" | "branch";
         include_thinking?: boolean;
         include_raw_tool_output?: boolean;
+        raw_char_offset?: number;
+        raw_char_limit?: number;
         project_dir?: string;
       };
       return withTargetDb(ctx, p.project_dir, (db, location) => {
@@ -679,6 +704,8 @@ export function registerMemoryExtension(
           mode: p.mode,
           includeThinking: p.include_thinking,
           includeRawToolOutput: p.include_raw_tool_output,
+          rawCharOffset: p.raw_char_offset,
+          rawCharLimit: p.raw_char_limit,
         });
         const warning = targetWarning(location, p.project_dir);
         return jsonToolResult(

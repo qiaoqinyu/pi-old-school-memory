@@ -8,19 +8,21 @@ import {
   runInTransaction,
   upsertFtsDoc,
 } from "./db.ts";
+import { getSourceAdapter } from "./adapters/index.ts";
 import { buildFtsQueryPlans, scopeWeight } from "./fts.ts";
 import {
-  extractTextFromContent,
   firstLine,
   readRawLineAtOffset,
 } from "./session-parser.ts";
 import {
   isNoteStatus,
+  isSessionSource,
   type MilestoneKind,
   type NoteKind,
   type NoteStatus,
   type ProjectLocation,
   type SearchScope,
+  type SessionSource,
 } from "./types.ts";
 
 function parseStringArray(json: string): string[] {
@@ -39,11 +41,14 @@ export interface ListSessionsOptions {
   since?: string;
   until?: string;
   file?: string;
+  source?: SessionSource;
   limit?: number;
 }
 
 export interface SessionListItem {
   sessionId: string;
+  source: SessionSource;
+  isSubagent: boolean;
   cwd: string;
   gitBranch: string | null;
   sessionName: string | null;
@@ -80,6 +85,10 @@ export function listSessions(
     where.push("s.touched_files_json LIKE ?");
     params.push(`%${options.file}%`);
   }
+  if (options.source) {
+    where.push("s.source = ?");
+    params.push(options.source);
+  }
 
   const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
   const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -87,7 +96,7 @@ export function listSessions(
   const rows = db
     .prepare(
       `SELECT
-         s.session_id, s.cwd, s.git_branch, s.session_name,
+         s.session_id, s.source, s.is_subagent, s.cwd, s.git_branch, s.session_name,
          s.started_at, s.ended_at, s.turn_count, s.entry_count,
          s.branch_count, s.first_user_msg, s.touched_files_json,
          (SELECT COUNT(*) FROM milestones m WHERE m.session_id = s.session_id) AS milestone_count
@@ -98,6 +107,8 @@ export function listSessions(
     )
     .all(...params, limit) as Array<{
     session_id: string;
+    source: string;
+    is_subagent: number;
     cwd: string;
     git_branch: string | null;
     session_name: string | null;
@@ -113,6 +124,8 @@ export function listSessions(
 
   return rows.map((r) => ({
     sessionId: r.session_id,
+    source: isSessionSource(r.source) ? r.source : "pi",
+    isSubagent: r.is_subagent === 1,
     cwd: r.cwd,
     gitBranch: r.git_branch,
     sessionName: r.session_name,
@@ -328,6 +341,7 @@ export interface SearchOptions {
   includeThinking?: boolean;
   activeNotesOnly?: boolean;
   sessionId?: string;
+  source?: SessionSource;
   branch?: string;
   file?: string;
   since?: string;
@@ -339,6 +353,7 @@ export interface SearchHit {
   docId: string;
   scope: string;
   sessionId: string;
+  source?: SessionSource;
   entryId: string;
   seq: number | null;
   role: string | null;
@@ -490,6 +505,12 @@ export function searchMemory(
   if (options.sessionId) {
     clauses.push("d.session_id = ?");
     filterParams.push(resolveSessionId(db, options.sessionId));
+  }
+  if (options.source) {
+    clauses.push(
+      "EXISTS (SELECT 1 FROM sessions ss WHERE ss.session_id = d.session_id AND ss.session_id != '' AND ss.source = ?)",
+    );
+    filterParams.push(options.source);
   }
   if (options.branch) {
     clauses.push("d.git_branch LIKE ?");
@@ -716,6 +737,30 @@ export function searchMemory(
     }
   }
 
+  const sourceBySession = new Map<string, SessionSource>();
+  const selectedSessionIds = Array.from(
+    new Set(
+      selected
+        .map((s) => s.row.session_id)
+        .filter((id) => typeof id === "string" && id.length > 0),
+    ),
+  );
+  if (selectedSessionIds.length > 0) {
+    const sourceRows = db
+      .prepare(
+        `SELECT session_id, source FROM sessions WHERE session_id IN (${selectedSessionIds.map(() => "?").join(", ")})`,
+      )
+      .all(...selectedSessionIds) as Array<{
+      session_id: string;
+      source: string;
+    }>;
+    for (const row of sourceRows) {
+      if (isSessionSource(row.source)) {
+        sourceBySession.set(row.session_id, row.source);
+      }
+    }
+  }
+
   const dedupHighlightTerms = Array.from(new Set(allHighlightTerms));
 
   return selected.map(({ row: r, score }) => {
@@ -726,6 +771,9 @@ export function searchMemory(
       docId: r.doc_id,
       scope: r.scope,
       sessionId: r.session_id,
+      ...(sourceBySession.has(r.session_id)
+        ? { source: sourceBySession.get(r.session_id)! }
+        : {}),
       entryId: r.entry_id,
       seq: r.seq,
       role: r.role,
@@ -763,6 +811,8 @@ export interface ReadSessionOptions {
   mode?: "window" | "branch";
   includeThinking?: boolean;
   includeRawToolOutput?: boolean;
+  rawCharOffset?: number;
+  rawCharLimit?: number;
 }
 
 export interface RenderedEntry {
@@ -778,15 +828,8 @@ export interface RenderedEntry {
   isError: boolean;
   content: string;
   thinking?: string;
-}
-
-function extractRawToolText(rawJson: string): string {
-  try {
-    const rec = JSON.parse(rawJson) as { message?: { content?: unknown } };
-    return extractTextFromContent(rec.message?.content).text;
-  } catch {
-    return "";
-  }
+  rawTotalChars?: number;
+  nextRawCharOffset?: number;
 }
 
 const MAX_CHARS_PER_ENTRY = 4000;
@@ -845,14 +888,29 @@ export function readSessionEntries(
   };
 
   const includeRaw = options.includeRawToolOutput === true;
+  const rawCharOffset = (() => {
+    const value = Math.floor(options.rawCharOffset ?? 0);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  })();
+  const rawCharLimit = (() => {
+    const value = Math.floor(options.rawCharLimit ?? 4000);
+    if (!Number.isFinite(value)) return 4000;
+    return Math.min(32000, Math.max(1, value));
+  })();
   const rawLocatorSelect = "e.byte_offset, e.byte_length AS raw_len";
-  const sessionFilePath = includeRaw
-    ? ((
-        db
-          .prepare("SELECT file_path FROM sessions WHERE session_id = ?")
-          .get(sessionId) as { file_path: string } | undefined
-      )?.file_path ?? null)
-    : null;
+  const sessionMetaRow = includeRaw
+    ? (db
+        .prepare("SELECT file_path, source FROM sessions WHERE session_id = ?")
+        .get(sessionId) as
+        | { file_path: string; source: string }
+        | undefined)
+    : undefined;
+  const sessionFilePath = sessionMetaRow?.file_path ?? null;
+  const sessionSource: SessionSource =
+    sessionMetaRow && isSessionSource(sessionMetaRow.source)
+      ? sessionMetaRow.source
+      : "pi";
+  const sourceAdapter = getSourceAdapter(sessionSource);
 
   let selected: RawEntryRow[] = [];
   let range: { fromSeq: number; toSeq: number } | null = null;
@@ -939,17 +997,31 @@ export function readSessionEntries(
     .map((r) => {
       const targetFiles = parseStringArray(r.target_files);
 
+      const isRawEntry =
+        r.role === "toolResult" || r.entry_type === "codex_context";
       let content = r.text_content;
-      if (r.role === "toolResult") {
+      let rawTotalChars: number | undefined;
+      let nextRawCharOffset: number | undefined;
+      if (isRawEntry) {
         if (includeRaw) {
           const rawLine =
             sessionFilePath !== null
               ? readRawLineAtOffset(sessionFilePath, r.byte_offset, r.raw_len)
               : null;
-          const rawText = rawLine ? extractRawToolText(rawLine) : "";
-          content = rawText
-            ? clip(rawText, maxChars)
-            : r.error_summary || "(empty tool output)";
+          const rawText = rawLine
+            ? sourceAdapter.extractRawToolText(rawLine)
+            : "";
+          if (rawText) {
+            const total = rawText.length;
+            const end = Math.min(total, rawCharOffset + rawCharLimit);
+            content = rawText.slice(rawCharOffset, end);
+            rawTotalChars = total;
+            if (end < total) nextRawCharOffset = end;
+          } else {
+            content = r.error_summary || "(empty tool output)";
+          }
+        } else if (r.entry_type === "codex_context") {
+          content = `[context: ${r.tool_name ?? "codex_context"}, ${r.raw_len} bytes raw; pass include_raw_tool_output=true to inspect]`;
         } else {
           content = r.is_error
             ? `[tool error: ${r.tool_name ?? "tool"}] ${r.error_summary || "(error)"}`
@@ -971,6 +1043,8 @@ export function readSessionEntries(
         targetFiles,
         isError: r.is_error === 1,
         content,
+        ...(rawTotalChars !== undefined ? { rawTotalChars } : {}),
+        ...(nextRawCharOffset !== undefined ? { nextRawCharOffset } : {}),
       };
 
       if (options.includeThinking && r.thinking_content) {
