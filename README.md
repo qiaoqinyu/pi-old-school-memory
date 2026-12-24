@@ -14,7 +14,7 @@ Timestamps are stored as UTC ISO-8601 across sessions, entries and Git commits, 
 Session logs are append-only, so the index follows the same rule. Tail sync verifies head/tail entry hashes and reads only newly appended bytes `[synced_byte_offset, fileSize)`; a rewritten or truncated log falls back to a full rebuild, and `/memory-sync` forces one. The index is refreshed when a tool or slash command reads it, not on every turn.
 
 `/timeline` custom messages stay in the lossless session log and remain readable with `memory_read`, but they are not indexed into dialogue FTS. To clear `/timeline` messages indexed by older versions and compact the database, run `/memory-sync` or `pi-old-school-memory sync --force` while the project memory is idle.
-- **L0 (Minimal Hot Cache)**: A compact, session-stable `<project_memory>` suffix appended via `before_agent_start` (preserving KV / Prompt Cache) with counts, branch-aware recent sessions (prioritizing the current branch), and active pinned notes (prioritizing `decision`/`deadend`, excluding `superseded`/`resolved`, and flagging code-drift staleness when later commits modify cited files).
+- **L0 (Minimal Hot Cache)**: A compact, session-stable `<project_memory>` suffix appended via `before_agent_start` (preserving KV / Prompt Cache) with counts, branch-aware recent sessions (prioritizing the current branch), and active pinned notes (prioritizing `decision`/`deadend`, excluding `superseded`/`resolved`, and flagging code-drift staleness when later commits modify cited files). Dynamic fields are sanitized before truncation, raw first-user messages stay out of system prompts, hard `maxChars` budgets include wrapper tags, and read instructions match the active client (`pi` tools vs `pi-old-school-memory` CLI).
 
 ### Storage Location (Multi-Worktree Friendly)
 
@@ -41,6 +41,7 @@ This is handled automatically. Before each scan, the sync looks for `.pi/old-sch
 | `memory_list_sessions` | Survey sessions across all worktrees with dates, branches, turn/branch counts, touched files, and milestone counts. |
 | `memory_search` | FTS5 `porter unicode61` + CJK 1+2-gram search with multi-query RRF, `branch`/`file` filters, `include_thinking` opt-in, `active_notes_only` filter, and zero-LLM note staleness metadata across `dialogue`, `thinking`, `tool`, `summary`, `note`, and `git` scopes. |
 | `memory_read` | Verbatim replay around an `entry_id` or `from_seq..to_seq` window, or `mode="branch"` to walk an exact active/abandoned `parentId` chain. Reads raw tool outputs directly from L2 JSONL byte offsets on demand. |
+| `memory_resume` | One read-only call to recover the active task in the current worktree: selected session, recent tail, compaction and abandoned-branch summaries, involved files, related active notes, exact pending/settled tool-call state verified against raw JSONL, and `[session_id#entry_id]` locators. Reports ambiguity instead of guessing when concurrent or tied sessions overlap. |
 | `memory_sql` | Read-only SQLite `SELECT` / `WITH` queries (requiring bounded recursion for `WITH RECURSIVE`) for cross-branch timelines and custom aggregations. |
 | `memory_pin` | Anchor a concise `decision`, `idea`, `deadend`, or `note` to the current session entry with automatic `commit_sha` capture, optional `supersedes` (marking prior notes `superseded`), and `status` (`active` \| `resolved`). |
 
@@ -51,6 +52,8 @@ Agents that are not Pi, such as agy or Claude Code, use the same database throug
 ```bash
 pi-old-school-memory search "<query>" [--queries "q1|q2"] [--scope note] [--branch B] [--file F] [--include-thinking] [--active-only] [--active-notes-only]
 pi-old-school-memory sessions | read <session-id> --entry <id> [--raw] | timeline | sql "<SELECT ...>" | schema
+pi-old-school-memory resume [--session ID] [--entry ID] [--turns N] [--client pi|agy|codex]
+pi-old-school-memory context [--client pi|agy|codex] [--max-chars N] [--hook]
 pi-old-school-memory pin decision "<conclusion and why>" --agent <name> [--files a,b] [--supersedes <id>] [--status active|resolved]
 pi-old-school-memory sync [--force]
 ```
@@ -62,6 +65,7 @@ pi-old-school-memory sync [--force]
 - `/note [decision:|idea:|deadend:] <text>` — Pin a thought or decision without interrupting your workflow.
 - `/timeline [limit] [--no-git] [branch:<name>]` — Zero-LLM-cost chronological project skeleton across all worktrees and commits.
 - `/retro [topic or outline]` — Launch a closed-loop retrospective investigation that produces traceable article/report material cited as `[session_id#entry_id]` and `[commit_sha]`.
+- `/memory-resume [session_id]` — UI-only read-only resume view for the active task in this worktree; never writes to the session log or model context.
 - `/memory-sync` — Force a full re-sync of all registered worktree sessions and Git commits. Also compacts the database: a full re-index rewrites every row, and FTS5 keeps the superseded index segments, so the file grows by roughly 20MB per re-index until the segments are merged and the database is vacuumed (`optimize` + `VACUUM`, about 1s on a 170MB database).
 
 ## Installation
