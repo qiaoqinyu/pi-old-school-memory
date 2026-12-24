@@ -25,6 +25,7 @@ import {
   searchMemory,
 } from "./queries.ts";
 import { MEMORY_NOTE_CUSTOM_TYPE, TIMELINE_CUSTOM_TYPE } from "./session-parser.ts";
+import { buildResume, formatResumeText } from "./resume.ts";
 import { syncProjectMemory, withSyncedMemoryDb } from "./sync.ts";
 import {
   isNoteKind,
@@ -702,6 +703,83 @@ export function registerMemoryExtension(
   });
 
   pi.registerTool({
+    name: "memory_resume",
+    label: "Memory: Resume",
+    description:
+      "Read-only task recovery: select the active session for this worktree (or an explicit session_id/entry_id) and return the recent tail, compaction summary, abandoned branch summaries, involved files, related active notes, exact tool-call state, and verbatim [session_id#entry_id] locators. Call this when the user asks to continue prior work.",
+    parameters: toolParameters({
+      type: "object",
+      properties: {
+        session_id: {
+          type: "string",
+          description:
+            "Optional explicit session_id (or unambiguous prefix) to resume. Required when entry_id is given.",
+        },
+        entry_id: {
+          type: "string",
+          description:
+            "Optional explicit anchor entry_id; returns that entry and its ancestors only.",
+        },
+        turns: {
+          type: "number",
+          description: "How many user turns to include in the tail (default 2, clamped 1..6).",
+        },
+        include_workspace: {
+          type: "boolean",
+          description: "Include a read-only git workspace status snapshot (default true).",
+        },
+        project_dir: {
+          type: "string",
+          description:
+            "Optional target project directory (supports ~ and paths relative to the current directory). Reads and syncs that project's shared memory database without changing this session.",
+        },
+      },
+      additionalProperties: false,
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const p = (params ?? {}) as {
+        session_id?: string;
+        entry_id?: string;
+        turns?: number;
+        include_workspace?: boolean;
+        project_dir?: string;
+      };
+      return withTargetDb(ctx, p.project_dir, (db, location) => {
+        const currentDbPath = resolveLocation(ctx.cwd).dbPath;
+        const currentSessionId = ctx.sessionManager?.getSessionId?.() ?? null;
+        const excludeSessionIds =
+          location.dbPath === currentDbPath &&
+          currentSessionId &&
+          !p.session_id
+            ? [currentSessionId]
+            : [];
+        const result = buildResume(db, location, {
+          sessionId: p.session_id,
+          entryId: p.entry_id,
+          turns: p.turns,
+          includeWorkspace: p.include_workspace,
+          excludeSessionIds,
+          client: "pi",
+        });
+        const warning = targetWarning(location, p.project_dir);
+        return jsonToolResult(
+          {
+            ...result,
+            ...(warning ? { warning } : {}),
+          },
+          {
+            state: result.state,
+            sessionId: result.selected?.sessionId ?? null,
+            toolCallState: result.selected?.toolCallState ?? null,
+            dbPath: location.dbPath,
+            isGitRepo: location.isGitRepo,
+          },
+        );
+      });
+    },
+  });
+
+  pi.registerTool({
     name: "memory_sql",
     label: "Memory: Read-Only SQL",
     description: `Run a read-only SQLite SELECT query against the project memory database for custom timelines, cross-branch comparisons, or aggregations.\n\n${MEMORY_DB_SCHEMA_SUMMARY}`,
@@ -988,6 +1066,27 @@ export function registerMemoryExtension(
       const { location } = ensureSynced(ctx, { refreshL0: true });
       const prompt = buildRetroPrompt(args ?? "", location);
       pi.sendUserMessage(prompt);
+    },
+  });
+
+  pi.registerCommand("memory-resume", {
+    description:
+      "Read-only resume view for the active task in this worktree. Usage: /memory-resume [session_id]",
+    handler: async (args, ctx) => {
+      const sessionId = (args ?? "").trim() || undefined;
+      const rendered = withSyncedDb(ctx, {}, (db, location) => {
+        const currentSessionId = ctx.sessionManager?.getSessionId?.() ?? null;
+        const result = buildResume(db, location, {
+          sessionId,
+          ...(sessionId || !currentSessionId
+            ? {}
+            : { excludeSessionIds: [currentSessionId] }),
+          client: "pi",
+        });
+        return formatResumeText(result);
+      });
+      // UI-only: never persist into the session log or model context.
+      ctx.ui?.notify?.(rendered, "info");
     },
   });
 

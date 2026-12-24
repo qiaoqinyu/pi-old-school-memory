@@ -51,13 +51,14 @@ test("registerMemoryExtension wires tools, commands, /note -> search, /timeline,
       "memory_list_sessions",
       "memory_pin",
       "memory_read",
+      "memory_resume",
       "memory_search",
       "memory_sql",
     ],
   );
   assert.deepEqual(
     Array.from(commands.keys()).sort(),
-    ["memory-sync", "note", "retro", "timeline"],
+    ["memory-resume", "memory-sync", "note", "retro", "timeline"],
   );
 
   const notifications: Array<{ msg: string; level: string }> = [];
