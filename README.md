@@ -7,7 +7,7 @@ Instead of prematurely compressing every conversation turn into lossy facts or b
 ## Architecture
 
 - **L2 (Lossless Event Log)**: Pi's native `~/.pi/agent/sessions/--<path>--/*.jsonl` files (tree-structured with `parentId`, `compaction`, `branch_summary`, `label`, and custom notes) + `git log`. Raw tool outputs are read directly from JSONL by recorded `(byte_offset, byte_length)` instead of being duplicated in SQLite.
-- **L1 (High-Scent Index)**: Local SQLite database powered by Node's built-in `node:sqlite` (zero external dependencies) with WAL mode, indexed `fts_docs` metadata, and contentless FTS5 `porter unicode61` full-text search with CJK 1+2-gram indexing, multi-query Reciprocal Rank Fusion (RRF), and substring fallback. The schema is versioned with `PRAGMA user_version` (Schema v4, with in-place migration from v3).
+- **L1 (High-Scent Index)**: Local SQLite database powered by Node's built-in `node:sqlite` (zero external dependencies) with WAL mode, indexed `fts_docs` metadata, and contentless FTS5 `porter unicode61` full-text search with CJK 1+2-gram indexing, multi-query Reciprocal Rank Fusion (RRF), and substring fallback. The schema is versioned with `PRAGMA user_version` (Schema v5, with sequential in-place migration from v3/v4 and a future-version guard). It also indexes lossless Agy and Codex CLI conversations (with source attribution, subagent metadata, template projection, and source-aware tool-call reconciliation) alongside Pi sessions.
 
 Timestamps are stored as UTC ISO-8601 across sessions, entries and Git commits, so date filters and ordering compare directly. A date-only `since`/`until` value covers that whole day.
 
@@ -38,9 +38,9 @@ This is handled automatically. Before each scan, the sync looks for `.pi/old-sch
 
 | Tool | Purpose |
 | --- | --- |
-| `memory_list_sessions` | Survey sessions across all worktrees with dates, branches, turn/branch counts, touched files, and milestone counts. |
-| `memory_search` | FTS5 `porter unicode61` + CJK 1+2-gram search with multi-query RRF, `branch`/`file` filters, `include_thinking` opt-in, `active_notes_only` filter, and zero-LLM note staleness metadata across `dialogue`, `thinking`, `tool`, `summary`, `note`, and `git` scopes. |
-| `memory_read` | Verbatim replay around an `entry_id` or `from_seq..to_seq` window, or `mode="branch"` to walk an exact active/abandoned `parentId` chain. Reads raw tool outputs directly from L2 JSONL byte offsets on demand. |
+| `memory_list_sessions` | Survey sessions across all worktrees with dates, branches, sources (`pi`/`agy`/`codex`), subagent state, turn/branch counts, touched files, and milestone counts. |
+| `memory_search` | FTS5 `porter unicode61` + CJK 1+2-gram search with multi-query RRF, `branch`/`file`/`source` filters, `include_thinking` opt-in, `active_notes_only` filter, and zero-LLM note staleness metadata across `dialogue`, `thinking`, `tool`, `summary`, `note`, and `git` scopes. |
+| `memory_read` | Verbatim replay around an `entry_id` or `from_seq..to_seq` window, or `mode="branch"` to walk an exact active/abandoned `parentId` chain. Reads raw tool outputs directly from L2 JSONL byte offsets on demand with `raw_char_offset` / `raw_char_limit` pagination (default 4,000, max 32,000 chars per page). |
 | `memory_resume` | One read-only call to recover the active task in the current worktree: selected session, recent tail, compaction and abandoned-branch summaries, involved files, related active notes, exact pending/settled tool-call state verified against raw JSONL, and `[session_id#entry_id]` locators. Reports ambiguity instead of guessing when concurrent or tied sessions overlap. |
 | `memory_sql` | Read-only SQLite `SELECT` / `WITH` queries (requiring bounded recursion for `WITH RECURSIVE`) for cross-branch timelines and custom aggregations. |
 | `memory_pin` | Anchor a concise `decision`, `idea`, `deadend`, or `note` to the current session entry with automatic `commit_sha` capture, optional `supersedes` (marking prior notes `superseded`), and `status` (`active` \| `resolved`). |
@@ -50,8 +50,8 @@ This is handled automatically. Before each scan, the sync looks for `.pi/old-sch
 Agents that are not Pi, such as agy or Claude Code, use the same database through `bin/pi-old-school-memory.ts`. Run it from anywhere inside the project; it finds the database the same way the extension does and syncs before every command. Read commands print JSON.
 
 ```bash
-pi-old-school-memory search "<query>" [--queries "q1|q2"] [--scope note] [--branch B] [--file F] [--include-thinking] [--active-only] [--active-notes-only]
-pi-old-school-memory sessions | read <session-id> --entry <id> [--raw] | timeline | sql "<SELECT ...>" | schema
+pi-old-school-memory search "<query>" [--queries "q1|q2"] [--scope note] [--branch B] [--file F] [--source agy|codex|pi] [--include-thinking] [--active-only] [--active-notes-only]
+pi-old-school-memory sessions --source agy|codex|pi | read <session-id> --entry <id> [--raw] [--raw-offset N] [--raw-limit N] | timeline | sql "<SELECT ...>" | schema
 pi-old-school-memory resume [--session ID] [--entry ID] [--turns N] [--client pi|agy|codex]
 pi-old-school-memory context [--client pi|agy|codex] [--max-chars N] [--hook]
 pi-old-school-memory pin decision "<conclusion and why>" --agent <name> [--files a,b] [--supersedes <id>] [--status active|resolved]
@@ -59,6 +59,8 @@ pi-old-school-memory sync [--force]
 ```
 
 `pi-old-school-memory` on `PATH` is a two-line shell wrapper that runs `node bin/pi-old-school-memory.ts`. Notes pinned from the command line are appended to `<database>.notes.jsonl` next to the database. That log, like Pi's session logs, is the source of truth: the index can be deleted and rebuilt without losing a note. Notes are append-only.
+
+Agy (`~/.gemini/antigravity-cli`) and Codex (`~/.codex`) sessions are discovered read-only, attributed to a project by the nearest Git `git-common-dir` (so nested repositories never leak into a parent and cross-repo multi-URI chats are quarantined), and indexed during sync. Override locations with `PI_MEMORY_AGY_DIR` / `PI_MEMORY_CODEX_DIR` or disable discovery with `PI_MEMORY_DISABLE_EXTERNAL=1`. `context --hook` is strictly read-only and accepts both Schema v4 and v5 databases.
 
 ## Slash Commands
 

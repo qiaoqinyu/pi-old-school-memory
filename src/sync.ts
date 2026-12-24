@@ -1625,6 +1625,16 @@ function syncProjectMemoryOnDb(
         });
       } else {
         const parsed = parseSessionJsonlFile(filePath, wt.cwd, branchGuess);
+        const collision = db
+          .prepare("SELECT source FROM sessions WHERE session_id = ?")
+          .get(parsed.sessionId) as { source: string } | undefined;
+        if (collision && collision.source !== "pi") {
+          process.stderr.write(
+            `pi-old-school-memory: skipping Pi session ${parsed.sessionId}: session_id already belongs to source ${collision.source}\n`,
+          );
+          sessionsSkipped++;
+          continue;
+        }
         pendingWrites.push({
           kind: "full",
           parsed,
