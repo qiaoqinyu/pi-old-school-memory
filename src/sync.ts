@@ -1549,11 +1549,19 @@ function syncProjectMemoryOnDb(
             : parseCodexRolloutFile(candidate);
         const malformedInterior = parsed.malformedInteriorLines ?? 0;
         const trailingPartial = parsed.hasTrailingPartialLine === true;
+        const previousEntryCount = Math.max(
+          prev?.entryCount ?? 0,
+          existingById?.entryCount ?? 0,
+        );
+        const zeroByteOverwrite =
+          previousEntryCount > 0 && parsed.entryCount === 0;
         if (
           malformedInterior > 0 ||
+          zeroByteOverwrite ||
           (trailingPartial &&
             (parsed.entryCount === 0 ||
-              (prev !== undefined && parsed.entryCount < prev.entryCount)))
+              (previousEntryCount > 0 &&
+                parsed.entryCount < previousEntryCount)))
         ) {
           summary.incomplete = true;
           incompleteSources.add(source);

@@ -1923,3 +1923,96 @@ test("mid-overwrite trailing partial Agy transcript preserves existing indexed r
   t.after(() => db.close());
   assert.equal(searchMemory(db, { query: "AGY_PARTIAL_THREE", scope: "dialogue" }).length, 1);
 });
+
+test("zero-byte Agy transcript overwrite preserves existing indexed rows on normal and force sync", (t) => {
+  const { root, agentDir, repo } = sandbox(t, "pi-mem-p1-zero-agy-");
+  const agyDir = join(root, "agy");
+  const summaries = openAgySummaryDb(agyDir);
+  insertAgySummary(summaries, {
+    conversationId: "zero-agy",
+    workspacePaths: [repo],
+    title: "Zero Agy",
+  });
+  const validLines = [
+    {
+      step_index: 1,
+      type: "USER_INPUT",
+      source: "USER_EXPLICIT",
+      content: "AGY_ZERO_KEEP_ONE",
+      created_at: "2026-12-12T09:00:00Z",
+    },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      content: "AGY_ZERO_KEEP_TWO",
+      created_at: "2026-12-12T09:01:00Z",
+    },
+  ];
+  const transcriptPath = writeAgyTranscript(agyDir, "zero-agy", validLines);
+  summaries.close();
+  const first = syncRepo(repo, agentDir, { agyDir });
+  const dbPath = first.location.dbPath;
+  const snapshot = () => {
+    const db = openMemoryDb(dbPath);
+    try {
+      return {
+        sessionCount: (
+          db
+            .prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id='agy:zero-agy'")
+            .get() as { n: number }
+        ).n,
+        entryCount: (
+          db
+            .prepare("SELECT entry_count FROM sessions WHERE session_id='agy:zero-agy'")
+            .get() as { entry_count: number }
+        ).entry_count,
+        entries: (
+          db
+            .prepare("SELECT COUNT(*) AS n FROM entries WHERE session_id='agy:zero-agy'")
+            .get() as { n: number }
+        ).n,
+        one: searchMemory(db, { query: "AGY_ZERO_KEEP_ONE", scope: "dialogue" }).length,
+        two: searchMemory(db, { query: "AGY_ZERO_KEEP_TWO", scope: "dialogue" }).length,
+      };
+    } finally {
+      db.close();
+    }
+  };
+  const baseline = {
+    sessionCount: 1,
+    entryCount: 2,
+    entries: 2,
+    one: 1,
+    two: 1,
+  };
+  assert.deepEqual(snapshot(), baseline);
+
+  // Normal sync while overwritten to 0 bytes.
+  writeFileSync(transcriptPath, "");
+  const normalZero = syncRepo(repo, agentDir, { agyDir });
+  assert.equal(normalZero.stats.externalSources?.agy?.incomplete, true);
+  assert.equal(normalZero.stats.externalSources?.agy?.indexed, 0);
+  assert.equal(normalZero.stats.externalSources?.agy?.skipped, 1);
+  assert.deepEqual(snapshot(), baseline);
+
+  // Restore and re-sync cleanly without duplicates.
+  writeAgyTranscript(agyDir, "zero-agy", validLines);
+  const normalRestored = syncRepo(repo, agentDir, { agyDir });
+  assert.equal(normalRestored.stats.externalSources?.agy?.incomplete, false);
+  assert.equal(normalRestored.stats.externalSources?.agy?.indexed, 1);
+  assert.deepEqual(snapshot(), baseline);
+
+  // Force sync while overwritten to 0 bytes.
+  writeFileSync(transcriptPath, "");
+  const forceZero = syncRepo(repo, agentDir, { agyDir, force: true });
+  assert.equal(forceZero.stats.externalSources?.agy?.incomplete, true);
+  assert.equal(forceZero.stats.externalSources?.agy?.indexed, 0);
+  assert.equal(forceZero.stats.externalSources?.agy?.skipped, 1);
+  assert.deepEqual(snapshot(), baseline);
+
+  // Restore and force re-sync cleanly without duplicates.
+  writeAgyTranscript(agyDir, "zero-agy", validLines);
+  const forceRestored = syncRepo(repo, agentDir, { agyDir, force: true });
+  assert.equal(forceRestored.stats.externalSources?.agy?.incomplete, false);
+  assert.deepEqual(snapshot(), baseline);
+});
