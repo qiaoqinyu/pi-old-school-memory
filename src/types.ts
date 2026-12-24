@@ -16,6 +16,15 @@ export function isNoteStatus(value: string): value is NoteStatus {
   return NOTE_STATUS_SET.has(value);
 }
 
+export const SESSION_SOURCES = ["pi", "agy", "codex"] as const;
+export type SessionSource = (typeof SESSION_SOURCES)[number];
+
+const SESSION_SOURCE_SET: ReadonlySet<string> = new Set(SESSION_SOURCES);
+
+export function isSessionSource(value: string): value is SessionSource {
+  return SESSION_SOURCE_SET.has(value);
+}
+
 export type MilestoneKind =
   | NoteKind
   | "compaction"
@@ -74,6 +83,7 @@ export interface ParsedSessionEntry {
   byteLength: number;
   lineHash: string;
   skipDialogueFts?: boolean;
+  isSubstantiveUser?: boolean;
 }
 
 export interface ParsedMilestone {
@@ -94,6 +104,8 @@ export interface ParsedMilestone {
 }
 
 export interface ParsedSessionFile {
+  source?: SessionSource;
+  isSubagent?: boolean;
   sessionId: string;
   cwd: string;
   filePath: string;
@@ -124,6 +136,15 @@ export interface GitCommitRecord {
   files: string[];
 }
 
+export interface ExternalSourceSyncSummary {
+  discovered: number;
+  matched: number;
+  indexed: number;
+  skipped: number;
+  metadataOnly: number;
+  incomplete: boolean;
+}
+
 export interface SyncStats {
   dbPath: string;
   worktreesScanned: number;
@@ -139,4 +160,7 @@ export interface SyncStats {
   totalMilestones: number;
   totalGitCommits: number;
   durationMs: number;
+  externalSources?: Partial<
+    Record<Exclude<SessionSource, "pi">, ExternalSourceSyncSummary>
+  >;
 }

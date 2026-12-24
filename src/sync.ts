@@ -116,6 +116,8 @@ function writeSessionRow(
     parsed.firstEntryHash ?? "",
     parsed.lastEntryHash ?? "",
     syncedAt,
+    parsed.source ?? "pi",
+    parsed.isSubagent ? 1 : 0,
   );
 }
 
@@ -125,6 +127,9 @@ function writeEntry(
   entry: ParsedSessionEntry,
 ): void {
   const filesJson = JSON.stringify(entry.targetFiles);
+  const isSubstantiveUser =
+    entry.isSubstantiveUser ??
+    (entry.role === "user" && entry.textContent.trim().length > 0);
   stmts.insertEntry.run(
     ctx.sessionId,
     entry.seq,
@@ -144,6 +149,7 @@ function writeEntry(
     entry.byteOffset,
     entry.byteLength,
     entry.lineHash,
+    isSubstantiveUser ? 1 : 0,
   );
 
   const ts = entry.timestamp ?? ctx.startedAt ?? "";

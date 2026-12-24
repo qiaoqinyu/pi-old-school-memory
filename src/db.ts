@@ -4,7 +4,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { tokenizeForFts } from "./fts.ts";
 import type { NoteStatus, SearchScope } from "./types.ts";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -38,11 +38,14 @@ CREATE TABLE IF NOT EXISTS sessions (
   synced_byte_offset INTEGER NOT NULL DEFAULT 0,
   first_entry_hash TEXT NOT NULL DEFAULT '',
   last_entry_hash TEXT NOT NULL DEFAULT '',
-  synced_at TEXT NOT NULL
+  synced_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'pi',
+  is_subagent INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd);
+CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 
 CREATE TABLE IF NOT EXISTS entries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,6 +67,7 @@ CREATE TABLE IF NOT EXISTS entries (
   byte_offset INTEGER NOT NULL DEFAULT 0,
   byte_length INTEGER NOT NULL DEFAULT 0,
   line_hash TEXT NOT NULL DEFAULT '',
+  is_substantive_user INTEGER NOT NULL DEFAULT 0,
   UNIQUE(session_id, entry_id)
 );
 
@@ -150,9 +154,16 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
 
-  if (getUserVersion(db) < SCHEMA_VERSION) {
+  const initialVersion = getUserVersion(db);
+  if (initialVersion > SCHEMA_VERSION) {
+    db.close();
+    throw new Error(
+      `Database schema version ${initialVersion} is newer than supported version ${SCHEMA_VERSION}; upgrade pi-old-school-memory.`,
+    );
+  }
+  if (initialVersion < SCHEMA_VERSION) {
     runInTransaction(db, () => {
-      const version = getUserVersion(db);
+      let version = getUserVersion(db);
       if (version >= SCHEMA_VERSION) return;
       if (version === 3) {
         db.exec(
@@ -165,7 +176,8 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
         db.exec(
           "CREATE INDEX IF NOT EXISTS idx_milestones_status ON milestones(status);",
         );
-      } else {
+        version = 4;
+      } else if (version !== 4) {
         if (version > 0 && version < 3) {
           db.exec("DROP TABLE IF EXISTS memory_fts;");
           db.exec("DROP TABLE IF EXISTS fts_docs;");
@@ -180,6 +192,29 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
             "DELETE FROM meta WHERE key = 'git_refs_fingerprint' OR key LIKE 'notes_log_sig:%';",
           );
         }
+        version = SCHEMA_VERSION;
+      }
+      if (version === 4) {
+        db.exec(
+          "ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'pi';",
+        );
+        db.exec(
+          "ALTER TABLE sessions ADD COLUMN is_subagent INTEGER NOT NULL DEFAULT 0;",
+        );
+        db.exec(
+          "ALTER TABLE entries ADD COLUMN is_substantive_user INTEGER NOT NULL DEFAULT 0;",
+        );
+        db.exec(
+          `UPDATE entries
+           SET is_substantive_user = 1
+           WHERE entry_type = 'message'
+             AND role = 'user'
+             AND trim(replace(replace(replace(text_content, char(9), ''), char(10), ''), char(13), '')) != ''`,
+        );
+        db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);",
+        );
+        version = 5;
       }
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     });
@@ -328,8 +363,9 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
         session_id, cwd, file_path, git_branch, session_name, parent_session,
         started_at, ended_at, entry_count, turn_count, branch_count,
         first_user_msg, touched_files_json, file_mtime_ms, file_size,
-        synced_byte_offset, first_entry_hash, last_entry_hash, synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        synced_byte_offset, first_entry_hash, last_entry_hash, synced_at,
+        source, is_subagent
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     updateSessionTail: db.prepare(
       `UPDATE sessions SET
@@ -353,8 +389,8 @@ export function prepareMemoryStatements(db: DatabaseSync): MemoryStatements {
         session_id, seq, entry_id, parent_id, entry_type, role, timestamp,
         is_active_branch, text_content, thinking_content, tool_name,
         target_files, is_error, error_summary, model,
-        byte_offset, byte_length, line_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        byte_offset, byte_length, line_hash, is_substantive_user
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     insertFtsDoc: db.prepare(
       `INSERT INTO fts_docs (
@@ -576,8 +612,8 @@ export function compactMemoryDb(db: DatabaseSync): void {
 
 export const MEMORY_DB_SCHEMA_SUMMARY = `Tables:
 - worktrees(cwd, session_dir, last_branch, last_seen_at)
-- sessions(session_id, cwd, file_path, git_branch, session_name, parent_session, started_at, ended_at, entry_count, turn_count, branch_count, first_user_msg, touched_files_json, file_mtime_ms, file_size, synced_byte_offset, first_entry_hash, last_entry_hash, synced_at)
-- entries(id, session_id, seq, entry_id, parent_id, entry_type, role, timestamp, is_active_branch, text_content, thinking_content, tool_name, target_files, is_error, error_summary, model, byte_offset, byte_length, line_hash) -- UNIQUE(session_id, entry_id); raw JSON lives in sessions.file_path at byte_offset..byte_offset+byte_length
+- sessions(session_id, cwd, file_path, git_branch, session_name, parent_session, started_at, ended_at, entry_count, turn_count, branch_count, first_user_msg, touched_files_json, file_mtime_ms, file_size, synced_byte_offset, first_entry_hash, last_entry_hash, synced_at, source, is_subagent) -- source IN ('pi','agy','codex')
+- entries(id, session_id, seq, entry_id, parent_id, entry_type, role, timestamp, is_active_branch, text_content, thinking_content, tool_name, target_files, is_error, error_summary, model, byte_offset, byte_length, line_hash, is_substantive_user) -- UNIQUE(session_id, entry_id); raw JSON lives in sessions.file_path at byte_offset..byte_offset+byte_length
 - milestones(milestone_id, kind, timestamp, session_id, entry_id, git_branch, commit_sha, title, summary, files_json, status, supersedes_id) -- kind IN ('decision','idea','deadend','note','compaction','branch_summary','label','git_commit'); status IN ('active','superseded','resolved')
 - git_commits(sha, short_sha, timestamp, author, refs, subject, body, files_json) -- timestamp is UTC ISO-8601
 - fts_docs(id, doc_id, scope, session_id, entry_id, seq, role, git_branch, timestamp, is_active_branch, files_json, title, body, status) -- indexed metadata + display text; scope IN ('dialogue','thinking','tool','summary','note','git')

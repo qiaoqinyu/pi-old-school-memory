@@ -72,7 +72,7 @@ function makeSandbox(t: TestContext, prefix: string) {
   return { root, cwd, agentDir, env, git, cliJson };
 }
 
-test("in-place v3 -> v4 schema migration preserves sessions, entries, milestones, and fts_docs without wiping", (t) => {
+test("in-place v3 -> v4 -> v5 schema migration preserves sessions, entries, milestones, and fts_docs without wiping", (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-mem-v4-mig-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dbPath = join(root, "memory.sqlite");
@@ -139,9 +139,9 @@ test("in-place v3 -> v4 schema migration preserves sessions, entries, milestones
   const db = openMemoryDb(dbPath);
   t.after(() => db.close());
 
-  assert.equal(SCHEMA_VERSION, 4);
+  assert.equal(SCHEMA_VERSION, 5);
   const ver = db.prepare("PRAGMA user_version").get() as { user_version: number };
-  assert.equal(ver.user_version, 4);
+  assert.equal(ver.user_version, 5);
 
   assert.equal(
     (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id = 's-keep'").get() as { n: number }).n,
@@ -151,6 +151,19 @@ test("in-place v3 -> v4 schema migration preserves sessions, entries, milestones
     (db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_id = 'e1'").get() as { n: number }).n,
     1,
   );
+  const migratedSession = db
+    .prepare("SELECT source, is_subagent FROM sessions WHERE session_id = 's-keep'")
+    .get() as { source: string; is_subagent: number };
+  assert.equal(migratedSession.source, "pi");
+  assert.equal(migratedSession.is_subagent, 0);
+  const migratedEntry = db
+    .prepare("SELECT is_substantive_user FROM entries WHERE entry_id = 'e1'")
+    .get() as { is_substantive_user: number };
+  assert.equal(migratedEntry.is_substantive_user, 1);
+  const sourceIndex = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_source'")
+    .get() as { name: string } | undefined;
+  assert.equal(sourceIndex?.name, "idx_sessions_source");
   const ms = db
     .prepare("SELECT status, supersedes_id FROM milestones WHERE milestone_id = 'entry:s-keep:n1'")
     .get() as { status: string; supersedes_id: string | null };
