@@ -4,12 +4,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { buildL0PromptContext } from "../src/context.ts";
 import { openMemoryDb, upsertFtsDocWithDb } from "../src/db.ts";
 import { registerMemoryExtension } from "../src/extension.ts";
 import { readGitCommits, resolveProjectLocation } from "../src/git.ts";
 import { getPiSessionDir } from "../src/paths.ts";
 import {
-  buildL0PromptContext,
   computeNoteStaleness,
   searchMemory,
 } from "../src/queries.ts";

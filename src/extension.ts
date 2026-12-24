@@ -5,6 +5,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { buildL0PromptContext } from "./context.ts";
 import { MEMORY_DB_SCHEMA_SUMMARY } from "./db.ts";
 import {
   readCurrentBranch,
@@ -15,7 +16,6 @@ import { appendNote, NOTE_MILESTONE_PREFIX } from "./notes.ts";
 import { ensureDatabaseIgnored } from "./paths.ts";
 import { resolveTargetProjectDir } from "./project-dir.ts";
 import {
-  buildL0PromptContext,
   formatTimelineText,
   getTimeline,
   insertPinNote,
@@ -215,7 +215,9 @@ export function registerMemoryExtension(
       },
       (db, resolvedLocation, stats) => {
         if (!state || state.cwd !== cwd || opts.refreshL0) {
-          const l0Context = buildL0PromptContext(db, resolvedLocation);
+          const l0Context = buildL0PromptContext(db, resolvedLocation, {
+            client: "pi",
+          });
           state = { cwd, location: resolvedLocation, l0Context };
         } else {
           // The L0 suffix stays fixed for prompt caching; only the location moves on.

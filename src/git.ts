@@ -79,9 +79,17 @@ function parseWorktreePorcelain(output: string): ParsedWorktreePorcelain {
   return parseWorktreePorcelainBlocks(output.split(/\r?\n/));
 }
 
-export function resolveProjectLocation(cwd: string): ProjectLocation {
+export function resolveProjectLocation(
+  cwd: string,
+  options?: { timeoutMs?: number },
+): ProjectLocation {
   const resolvedCwd = resolve(cwd);
-  const commonDirRaw = runGit(resolvedCwd, ["rev-parse", "--git-common-dir"]);
+  const timeoutMs = options?.timeoutMs;
+  const commonDirRaw = runGit(
+    resolvedCwd,
+    ["rev-parse", "--git-common-dir"],
+    timeoutMs,
+  );
 
   if (!commonDirRaw) {
     return {
@@ -97,7 +105,11 @@ export function resolveProjectLocation(cwd: string): ProjectLocation {
   }
 
   const gitCommonDir = resolve(resolvedCwd, commonDirRaw.trim());
-  const topLevelRaw = runGit(resolvedCwd, ["rev-parse", "--show-toplevel"]);
+  const topLevelRaw = runGit(
+    resolvedCwd,
+    ["rev-parse", "--show-toplevel"],
+    timeoutMs,
+  );
   const gitTopLevel = topLevelRaw ? resolve(resolvedCwd, topLevelRaw.trim()) : null;
 
   const worktreeSet = new Set<string>();
@@ -106,15 +118,18 @@ export function resolveProjectLocation(cwd: string): ProjectLocation {
     worktreeSet.add(gitTopLevel);
   }
 
-  const porcelainZ = runGit(resolvedCwd, [
-    "worktree",
-    "list",
-    "--porcelain",
-    "-z",
-  ]);
+  const porcelainZ = runGit(
+    resolvedCwd,
+    ["worktree", "list", "--porcelain", "-z"],
+    timeoutMs,
+  );
   const porcelain =
     porcelainZ ??
-    runGit(resolvedCwd, ["worktree", "list", "--porcelain"]);
+    runGit(
+      resolvedCwd,
+      ["worktree", "list", "--porcelain"],
+      timeoutMs,
+    );
   const parsed = porcelain
     ? parseWorktreePorcelain(porcelain)
     : { paths: [], branches: new Map<string, string | null>() };
@@ -377,4 +392,142 @@ export function readGitCommits(
   }
 
   return commits;
+}
+
+
+export interface WorkspaceStatusEntry {
+  status: string;
+  path: string;
+  origPath?: string;
+}
+
+export type WorkspaceStatusSnapshot =
+  | {
+      available: true;
+      cwd: string;
+      branch: string | null;
+      headSha: string | null;
+      dirtyCount: number;
+      entries: WorkspaceStatusEntry[];
+      truncated: boolean;
+      sampledAt: string;
+    }
+  | {
+      available: false;
+      cwd: string;
+      reason: "not_git" | "timeout" | "error";
+      sampledAt: string;
+    };
+
+const MAX_STATUS_BUFFER = 2 * 1024 * 1024;
+
+function runGitStatus(
+  cwd: string,
+  args: string[],
+  timeoutMs: number,
+): { ok: true; stdout: string } | { ok: false; reason: "timeout" | "error" } {
+  try {
+    const stdout = execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: MAX_STATUS_BUFFER,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return { ok: true, stdout };
+  } catch (err) {
+    const e = err as { code?: string | number; killed?: boolean };
+    if (e.code === "ETIMEDOUT" || e.killed === true) {
+      return { ok: false, reason: "timeout" };
+    }
+    return { ok: false, reason: "error" };
+  }
+}
+
+export function readWorkspaceStatus(
+  cwd: string,
+  options?: { timeoutMs?: number; maxFiles?: number },
+): WorkspaceStatusSnapshot {
+  const resolvedCwd = resolve(cwd);
+  const timeoutMs = options?.timeoutMs ?? 1500;
+  const maxFiles = Math.max(0, options?.maxFiles ?? 30);
+  const sampledAt = new Date().toISOString();
+
+  let inRepo = findGitDir(resolvedCwd) !== null;
+  if (!inRepo) {
+    const probe = runGitStatus(
+      resolvedCwd,
+      ["--no-optional-locks", "rev-parse", "--is-inside-work-tree"],
+      timeoutMs,
+    );
+    if (!probe.ok) {
+      if (probe.reason === "timeout") {
+        return { available: false, cwd: resolvedCwd, reason: "timeout", sampledAt };
+      }
+      return { available: false, cwd: resolvedCwd, reason: "not_git", sampledAt };
+    }
+    inRepo = probe.stdout.trim() === "true";
+  }
+  if (!inRepo) {
+    return { available: false, cwd: resolvedCwd, reason: "not_git", sampledAt };
+  }
+
+  const status = runGitStatus(
+    resolvedCwd,
+    [
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=normal",
+    ],
+    timeoutMs,
+  );
+  if (!status.ok) {
+    return { available: false, cwd: resolvedCwd, reason: status.reason, sampledAt };
+  }
+
+  const entries: WorkspaceStatusEntry[] = [];
+  let dirtyCount = 0;
+  const tokens = status.stdout.split("\u0000");
+  for (let i = 0; i < tokens.length; i++) {
+    const record = tokens[i]!;
+    if (!record) continue;
+    const statusCode = record.slice(0, 2);
+    const path = record.slice(3);
+    const x = statusCode[0] ?? " ";
+    const y = statusCode[1] ?? " ";
+    let origPath: string | undefined;
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      const next = tokens[i + 1];
+      if (next !== undefined) {
+        origPath = next;
+        i++;
+      }
+    }
+    dirtyCount++;
+    if (entries.length < maxFiles) {
+      entries.push(
+        origPath !== undefined
+          ? { status: statusCode, path, origPath }
+          : { status: statusCode, path },
+      );
+    }
+  }
+
+  const rawBranch = readCurrentBranch(resolvedCwd);
+  const branch =
+    rawBranch && !rawBranch.startsWith("detached@") ? rawBranch : null;
+  const headSha = readHeadSha(resolvedCwd);
+
+  return {
+    available: true,
+    cwd: resolvedCwd,
+    branch,
+    headSha,
+    dirtyCount,
+    entries,
+    truncated: dirtyCount > maxFiles,
+    sampledAt,
+  };
 }

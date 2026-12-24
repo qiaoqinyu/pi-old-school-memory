@@ -188,9 +188,16 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
   return db;
 }
 
-export function openReadOnlyMemoryDb(dbPath: string): DatabaseSync {
+export function openReadOnlyMemoryDb(
+  dbPath: string,
+  options?: { busyTimeoutMs?: number },
+): DatabaseSync {
   const db = new DatabaseSync(dbPath, { readOnly: true });
-  db.exec("PRAGMA busy_timeout = 5000;");
+  const busyTimeoutMs = Math.max(
+    0,
+    Math.floor(options?.busyTimeoutMs ?? 5000),
+  );
+  db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
   db.exec("PRAGMA query_only = ON;");
   return db;
 }

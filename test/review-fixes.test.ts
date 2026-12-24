@@ -4,10 +4,11 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmS
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { buildL0PromptContext } from "../src/context.ts";
 import { openMemoryDb, upsertFtsDocWithDb } from "../src/db.ts";
 import { registerMemoryExtension } from "../src/extension.ts";
 import { ensureDatabaseIgnored, getPiSessionDir } from "../src/paths.ts";
-import { buildL0PromptContext, readSessionEntries, resolveSessionId, searchMemory } from "../src/queries.ts";
+import { readSessionEntries, resolveSessionId, searchMemory } from "../src/queries.ts";
 import { MEMORY_NOTE_CUSTOM_TYPE } from "../src/session-parser.ts";
 import { syncProjectMemory } from "../src/sync.ts";
 

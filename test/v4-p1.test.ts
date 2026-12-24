@@ -12,12 +12,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { buildL0PromptContext } from "../src/context.ts";
 import { SCHEMA_VERSION, openMemoryDb, reconcileSupersessions } from "../src/db.ts";
 import { registerMemoryExtension } from "../src/extension.ts";
 import { readHeadSha, resolveProjectLocation } from "../src/git.ts";
 import { getPiSessionDir } from "../src/paths.ts";
 import {
-  buildL0PromptContext,
   computeNoteStaleness,
   runReadOnlySql,
   searchMemory,
