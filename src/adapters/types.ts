@@ -19,6 +19,7 @@ export interface DiscoveredExternalSession {
 export interface ExternalDiscoveryResult {
   sessions: DiscoveredExternalSession[];
   summary: ExternalSourceSyncSummary;
+  authoritative: boolean;
 }
 
 export interface ToolReconciliationEntry {

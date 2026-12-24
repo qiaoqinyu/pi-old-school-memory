@@ -151,9 +151,6 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA busy_timeout = 5000;");
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA synchronous = NORMAL;");
-
   const initialVersion = getUserVersion(db);
   if (initialVersion > SCHEMA_VERSION) {
     db.close();
@@ -161,9 +158,18 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
       `Database schema version ${initialVersion} is newer than supported version ${SCHEMA_VERSION}; upgrade pi-old-school-memory.`,
     );
   }
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA synchronous = NORMAL;");
+
   if (initialVersion < SCHEMA_VERSION) {
-    runInTransaction(db, () => {
+    try {
+      runInTransaction(db, () => {
       let version = getUserVersion(db);
+      if (version > SCHEMA_VERSION) {
+        throw new Error(
+          `Database schema version ${version} is newer than supported version ${SCHEMA_VERSION}; upgrade pi-old-school-memory.`,
+        );
+      }
       if (version >= SCHEMA_VERSION) return;
       if (version === 3) {
         db.exec(
@@ -217,7 +223,11 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
         version = 5;
       }
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
-    });
+      });
+    } catch (err) {
+      db.close();
+      throw err;
+    }
   }
 
   return db;

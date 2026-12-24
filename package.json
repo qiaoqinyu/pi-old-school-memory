@@ -25,7 +25,7 @@
     ]
   },
   "scripts": {
-    "test": "PI_MEMORY_DISABLE_EXTERNAL=1 node --test test/*.test.ts"
+    "test": "env -u PI_MEMORY_AGY_DIR -u PI_MEMORY_CODEX_DIR PI_MEMORY_DISABLE_EXTERNAL=1 node --test test/*.test.ts"
   },
   "bin": {
     "pi-old-school-memory": "./bin/pi-old-school-memory.ts"

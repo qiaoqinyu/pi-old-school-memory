@@ -60,9 +60,11 @@ export function discoverAgySessions(
 ): ExternalDiscoveryResult {
   const sessions: DiscoveredExternalSession[] = [];
   const summary = emptySummary();
-  if (!agyDir) return { sessions, summary };
+  if (!agyDir) return { sessions, summary, authoritative: false };
   const summariesPath = join(agyDir, "conversation_summaries.db");
-  if (!existsSync(summariesPath)) return { sessions, summary };
+  if (!existsSync(summariesPath)) {
+    return { sessions, summary, authoritative: false };
+  }
 
   let db;
   try {
@@ -76,7 +78,7 @@ export function discoverAgySessions(
     );
     if (!columns.has("conversation_id") || !columns.has("workspace_uris")) {
       summary.incomplete = true;
-      return { sessions, summary };
+      return { sessions, summary, authoritative: false };
     }
     const selectSql = `SELECT
       conversation_id,
@@ -204,10 +206,10 @@ export function discoverAgySessions(
       });
     }
     summary.indexed = sessions.length;
-    return { sessions, summary };
+    return { sessions, summary, authoritative: true };
   } catch {
     summary.incomplete = true;
-    return { sessions: [], summary };
+    return { sessions: [], summary, authoritative: false };
   } finally {
     if (db) {
       try {
@@ -302,9 +304,6 @@ export function parseAgyTranscriptFile(
           valueToText(rec.error || rec.content),
           600,
         );
-      }
-      if (!isError && Array.isArray(rec.media) && rec.media.length > 0) {
-        targetFiles = [`media:${rec.media.length}`];
       }
     } else if (recType === "CHECKPOINT") {
       entryType = "compaction";

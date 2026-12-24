@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  chmodSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -357,9 +357,27 @@ test("schema v3->v4->v5 sequential migration, v4 in-place upgrade, and v6 future
   const v6Path = join(root, "v6.sqlite");
   const v6 = new DatabaseSync(v6Path);
   v6.exec(v4SchemaSql());
+  v6.exec("CREATE TABLE user_data (v INTEGER); INSERT INTO user_data VALUES (42);");
   v6.exec("PRAGMA user_version = 6;");
   v6.close();
   assert.throws(() => openMemoryDb(v6Path), /newer than supported version 5/);
+  const v6Check = new DatabaseSync(v6Path, { readOnly: true });
+  try {
+    assert.equal(
+      (v6Check.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode,
+      "delete",
+    );
+    assert.equal(
+      (v6Check.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+      6,
+    );
+    assert.equal(
+      (v6Check.prepare("SELECT v FROM user_data").get() as { v: number }).v,
+      42,
+    );
+  } finally {
+    v6Check.close();
+  }
 });
 
 test("Agy adapter indexes full/fallback/subagent/metadata-only, tools, raw pagination, and resume exclusion", (t) => {
@@ -527,9 +545,20 @@ test("Agy adapter indexes full/fallback/subagent/metadata-only, tools, raw pagin
     .get() as { n: number };
   assert.equal(dupEntry.n, 2);
   const mediaRow = db
-    .prepare("SELECT target_files FROM entries WHERE session_id='agy:conv-top' AND entry_id='step-6'")
-    .get() as { target_files: string };
-  assert.match(mediaRow.target_files, /media:2/);
+    .prepare("SELECT seq, target_files FROM entries WHERE session_id='agy:conv-top' AND entry_id='step-6'")
+    .get() as { seq: number; target_files: string };
+  assert.deepEqual(JSON.parse(mediaRow.target_files), []);
+  const mediaRaw = readSessionEntries(db, {
+    sessionId: "agy:conv-top",
+    fromSeq: mediaRow.seq,
+    toSeq: mediaRow.seq,
+    includeRawToolOutput: true,
+  }).entries[0]!;
+  assert.match(mediaRaw.content, /\[media: 2 item\(s\)\]/);
+  const convTopTouched = db
+    .prepare("SELECT touched_files_json FROM sessions WHERE session_id='agy:conv-top'")
+    .get() as { touched_files_json: string };
+  assert.ok(!convTopTouched.touched_files_json.includes("media:"));
 
   assert.equal(searchMemory(db, { query: "AGY_HUMAN_GOAL" })[0]?.source, "agy");
   assert.equal(
@@ -547,6 +576,9 @@ test("Agy adapter indexes full/fallback/subagent/metadata-only, tools, raw pagin
   assert.equal(resume.selected?.sessionId, "agy:conv-top");
   assert.equal(resume.selected?.source, "agy");
   assert.equal(resume.selected?.toolCallState, "unknown");
+  assert.ok(
+    !resume.selected?.involvedFiles.some((file) => file.startsWith("media:")),
+  );
   const warningText = resume.warnings.join("\n");
   assert.match(warningText, /observedRunning=1/);
   assert.match(warningText, /lastPlannerToolCalls=2/);
@@ -1206,7 +1238,7 @@ test("cross-client search filters, CLI flags/pagination, cross-client resume, sa
   {
     const { root, agentDir, repo, env } = sandbox(t, "pi-mem-p1-readresume-");
     const longText = `PI_RAW_START ${"R".repeat(9000)} PI_RAW_END`;
-    writePiSession(repo, agentDir, "pi-old", [
+    const piFile = writePiSession(repo, agentDir, "pi-old", [
       piHeader("pi-old", repo, "2026-12-01T09:00:00Z"),
       piUser("u1", null, "OLD_PI_TASK", "2026-12-01T09:01:00Z"),
       {
@@ -1283,6 +1315,21 @@ test("cross-client search filters, CLI flags/pagination, cross-client resume, sa
     assert.equal(readJson.entries[0]?.content.length, 250);
     assert.ok((readJson.entries[0]?.rawTotalChars ?? 0) > 9000);
     assert.equal(readJson.entries[0]?.nextRawCharOffset, 350);
+
+    // Mutating the raw line without re-syncing must not decode mismatched bytes.
+    const original = readFileSync(piFile, "utf8");
+    writeFileSync(piFile, original.replace("PI_RAW_START", "PI_RAW_TAMPR"));
+    const staleRaw = readSessionEntries(db, {
+      sessionId: "pi-old",
+      fromSeq: 3,
+      toSeq: 3,
+      includeRawToolOutput: true,
+    }).entries[0]!;
+    assert.equal(
+      staleRaw.content,
+      "[raw tool output unavailable: source file changed or missing; re-sync to refresh]",
+    );
+    assert.equal(staleRaw.rawTotalChars, undefined);
   }
 
   // Safe force preserves Agy sessions when disabled or incomplete and keeps Pi pins.
@@ -1445,4 +1492,318 @@ test("cross-client search filters, CLI flags/pagination, cross-client resume, sa
     );
     checkV4.close();
   }
+});
+
+test("safe force preserves external sessions when discovery store is missing or parsing fails", (t) => {
+  // Agy missing conversation_summaries.db, then restore, then parse failure.
+  {
+    const { root, agentDir, repo } = sandbox(t, "pi-mem-p1-force-missing-agy-");
+    writePiSession(repo, agentDir, "pi-keep", [
+      piHeader("pi-keep", repo, "2026-12-01T09:00:00Z"),
+      piUser("u1", null, "PI_KEEP_TASK", "2026-12-01T09:01:00Z"),
+    ]);
+    const agyDir = join(root, "agy");
+    const summaries = openAgySummaryDb(agyDir);
+    insertAgySummary(summaries, {
+      conversationId: "force-preserve",
+      workspacePaths: [repo],
+      title: "Force Preserve",
+    });
+    writeAgyTranscript(agyDir, "force-preserve", [
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        content: "AGY_FORCE_PRESERVE_BODY",
+        created_at: "2026-12-02T09:00:00Z",
+      },
+    ]);
+    summaries.close();
+    const initial = syncRepo(repo, agentDir, { agyDir });
+    let db = openMemoryDb(initial.location.dbPath);
+    insertPinNote(db, {
+      sessionId: "pi-keep",
+      entryId: "u1",
+      kind: "decision",
+      text: "PI_PIN_KEEP_MISSING_AGY",
+      gitBranch: "main",
+      files: [],
+    });
+    const entriesBefore = (
+      db
+        .prepare("SELECT COUNT(*) AS n FROM entries WHERE session_id='agy:force-preserve'")
+        .get() as { n: number }
+    ).n;
+    assert.ok(entriesBefore > 0);
+    db.close();
+
+    const summaryPath = join(agyDir, "conversation_summaries.db");
+    const backupPath = join(agyDir, "conversation_summaries.db.bak");
+    renameSync(summaryPath, backupPath);
+    const missingForce = syncRepo(repo, agentDir, { agyDir, force: true });
+    db = openMemoryDb(missingForce.location.dbPath);
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id='agy:force-preserve'").get() as { n: number }).n,
+      1,
+    );
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS n FROM entries WHERE session_id='agy:force-preserve'").get() as { n: number }).n,
+      entriesBefore,
+    );
+    assert.ok(searchMemory(db, { query: "AGY_FORCE_PRESERVE_BODY" }).length >= 1);
+    assert.ok(searchMemory(db, { query: "PI_PIN_KEEP_MISSING_AGY", scope: "note" }).length >= 1);
+    assert.ok(searchMemory(db, { query: "PI_KEEP_TASK" }).length >= 1);
+    db.close();
+
+    renameSync(backupPath, summaryPath);
+    const restored = syncRepo(repo, agentDir, { agyDir });
+    assert.equal(restored.stats.externalSources?.agy?.indexed, 0);
+    db = openMemoryDb(restored.location.dbPath);
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id='agy:force-preserve'").get() as { n: number }).n,
+      1,
+    );
+    assert.ok(searchMemory(db, { query: "AGY_FORCE_PRESERVE_BODY" }).length >= 1);
+    assert.ok(searchMemory(db, { query: "PI_PIN_KEEP_MISSING_AGY", scope: "note" }).length >= 1);
+    db.close();
+
+    const transcriptPath = join(
+      agyDir,
+      "brain",
+      "force-preserve",
+      ".system_generated",
+      "logs",
+      "transcript_full.jsonl",
+    );
+    rmSync(transcriptPath);
+    mkdirSync(transcriptPath, { recursive: true });
+    const parseFail = syncRepo(repo, agentDir, { agyDir, force: true });
+    assert.equal(parseFail.stats.externalSources?.agy?.incomplete, true);
+    db = openMemoryDb(parseFail.location.dbPath);
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id='agy:force-preserve'").get() as { n: number }).n,
+      1,
+    );
+    assert.ok(searchMemory(db, { query: "AGY_FORCE_PRESERVE_BODY" }).length >= 1);
+    assert.ok(searchMemory(db, { query: "PI_PIN_KEEP_MISSING_AGY", scope: "note" }).length >= 1);
+    db.close();
+  }
+
+  // Codex sessions/ directory temporarily missing on force.
+  {
+    const { root, agentDir, repo } = sandbox(t, "pi-mem-p1-force-missing-codex-");
+    const codexDir = join(root, "codex");
+    writeCodexRollout(codexDir, "sessions/force.jsonl", [
+      { timestamp: "2026-12-02T09:00:00Z", type: "session_meta", payload: { id: "force-codex", cwd: repo } },
+      {
+        timestamp: "2026-12-02T09:00:01Z",
+        type: "response_item",
+        payload: { type: "message", role: "user", content: [{ type: "input_text", text: "CODEX_FORCE_PRESERVE_BODY" }] },
+      },
+    ]);
+    const initial = syncRepo(repo, agentDir, { codexDir });
+    let db = openMemoryDb(initial.location.dbPath);
+    insertPinNote(db, {
+      sessionId: null,
+      entryId: null,
+      kind: "decision",
+      text: "PI_PIN_KEEP_MISSING_CODEX",
+      gitBranch: "main",
+      files: [],
+    });
+    db.close();
+    const sessionsPath = join(codexDir, "sessions");
+    const backupPath = join(codexDir, "sessions.bak");
+    renameSync(sessionsPath, backupPath);
+    const missingForce = syncRepo(repo, agentDir, { codexDir, force: true });
+    db = openMemoryDb(missingForce.location.dbPath);
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id='codex:force-codex'").get() as { n: number }).n,
+      1,
+    );
+    assert.ok(searchMemory(db, { query: "CODEX_FORCE_PRESERVE_BODY" }).length >= 1);
+    assert.ok(searchMemory(db, { query: "PI_PIN_KEEP_MISSING_CODEX", scope: "note" }).length >= 1);
+    db.close();
+    renameSync(backupPath, sessionsPath);
+    const restored = syncRepo(repo, agentDir, { codexDir });
+    assert.equal(restored.stats.externalSources?.codex?.indexed, 0);
+    db = openMemoryDb(restored.location.dbPath);
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id='codex:force-codex'").get() as { n: number }).n,
+      1,
+    );
+    assert.ok(searchMemory(db, { query: "CODEX_FORCE_PRESERVE_BODY" }).length >= 1);
+    db.close();
+  }
+});
+
+test("non-force sync skips unchanged Agy and Codex files on mtime/size", (t) => {
+  const { root, agentDir, repo } = sandbox(t, "pi-mem-p1-skip-unchanged-");
+  writePiSession(repo, agentDir, "pi-skip", [
+    piHeader("pi-skip", repo, "2026-12-01T09:00:00Z"),
+    piUser("u1", null, "PI_SKIP_TASK", "2026-12-01T09:01:00Z"),
+  ]);
+  const agyDir = join(root, "agy");
+  const summaries = openAgySummaryDb(agyDir);
+  insertAgySummary(summaries, {
+    conversationId: "skip-agy",
+    workspacePaths: [repo],
+  });
+  writeAgyTranscript(agyDir, "skip-agy", [
+    { step_index: 1, type: "USER_INPUT", source: "USER_EXPLICIT", content: "AGY_SKIP_BODY", created_at: "2026-12-02T09:00:00Z" },
+  ]);
+  summaries.close();
+  const codexDir = join(root, "codex");
+  writeCodexRollout(codexDir, "sessions/skip.jsonl", [
+    { timestamp: "2026-12-03T09:00:00Z", type: "session_meta", payload: { id: "skip-codex", cwd: repo } },
+    {
+      timestamp: "2026-12-03T09:00:01Z",
+      type: "response_item",
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text: "CODEX_SKIP_BODY" }] },
+    },
+  ]);
+  const first = syncRepo(repo, agentDir, { agyDir, codexDir });
+  const db = openMemoryDb(first.location.dbPath);
+  const entriesBefore = (
+    db.prepare("SELECT COUNT(*) AS n FROM entries").get() as { n: number }
+  ).n;
+  const ftsBefore = (
+    db.prepare("SELECT COUNT(*) AS n FROM fts_docs").get() as { n: number }
+  ).n;
+  const second = syncRepo(repo, agentDir, { agyDir, codexDir });
+  assert.equal(second.stats.sessionsSynced, 0);
+  assert.ok((second.stats.externalSources?.agy?.skipped ?? 0) >= 1);
+  assert.ok((second.stats.externalSources?.codex?.skipped ?? 0) >= 1);
+  assert.equal(second.stats.externalSources?.agy?.indexed, 0);
+  assert.equal(second.stats.externalSources?.codex?.indexed, 0);
+  assert.equal(
+    (db.prepare("SELECT COUNT(*) AS n FROM entries").get() as { n: number }).n,
+    entriesBefore,
+  );
+  assert.equal(
+    (db.prepare("SELECT COUNT(*) AS n FROM fts_docs").get() as { n: number }).n,
+    ftsBefore,
+  );
+  db.close();
+});
+
+test("Codex reconciliation caps at 80 tool entries and ignores plain assistant rows", (t) => {
+  const { root, agentDir, repo } = sandbox(t, "pi-mem-p1-codex-cap-");
+  const codexDir = join(root, "codex");
+  const makeRollout = (
+    id: string,
+    pairCount: number,
+    plainAssistantCount: number,
+  ): unknown[] => {
+    const lines: unknown[] = [
+      {
+        timestamp: "2026-12-12T09:00:00Z",
+        type: "session_meta",
+        payload: { id, cwd: repo },
+      },
+      {
+        timestamp: "2026-12-12T09:00:01Z",
+        type: "response_item",
+        payload: { type: "message", role: "user", content: [{ type: "input_text", text: `TASK_${id}` }] },
+      },
+    ];
+    for (let i = 0; i < plainAssistantCount; i++) {
+      lines.push({
+        timestamp: `2026-12-12T09:01:${String(i % 60).padStart(2, "0")}Z`,
+        type: "response_item",
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `plain assistant ${i}` }] },
+      });
+    }
+    for (let i = 0; i < pairCount; i++) {
+      lines.push(
+        {
+          timestamp: `2026-12-12T09:02:${String(i % 60).padStart(2, "0")}Z`,
+          type: "response_item",
+          payload: { type: "function_call", name: "shell", call_id: `c-${i}`, arguments: "{}" },
+        },
+        {
+          timestamp: `2026-12-12T09:03:${String(i % 60).padStart(2, "0")}Z`,
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: `c-${i}`, output: `out-${i}` },
+        },
+      );
+    }
+    return lines;
+  };
+  writeCodexRollout(codexDir, "sessions/under-cap.jsonl", makeRollout("codex-under", 40, 10));
+  const first = syncRepo(repo, agentDir, { codexDir });
+  let db = openMemoryDb(first.location.dbPath);
+  const under = buildResume(db, first.location, {
+    sessionId: "codex:codex-under",
+    includeWorkspace: false,
+  });
+  assert.equal(under.selected?.toolCallState, "settled");
+  db.close();
+
+  writeCodexRollout(codexDir, "sessions/over-cap.jsonl", makeRollout("codex-over", 41, 0));
+  const second = syncRepo(repo, agentDir, { codexDir });
+  db = openMemoryDb(second.location.dbPath);
+  t.after(() => db.close());
+  const over = buildResume(db, second.location, {
+    sessionId: "codex:codex-over",
+    includeWorkspace: false,
+  });
+  assert.equal(over.selected?.toolCallState, "unknown");
+  assert.ok(
+    over.warnings.some((warning) =>
+      /scan window was exceeded|last 80 tool entries/i.test(warning),
+    ),
+  );
+});
+
+test("Codex strips inline single-block templates and discovers a single-line rollout without newline", (t) => {
+  const { root, agentDir, repo } = sandbox(t, "pi-mem-p1-codex-inline-");
+  const codexDir = join(root, "codex");
+  writeCodexRollout(codexDir, "sessions/inline.jsonl", [
+    { timestamp: "2026-12-12T09:00:00Z", type: "session_meta", payload: { id: "codex-inline", cwd: repo } },
+    {
+      timestamp: "2026-12-12T09:00:01Z",
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [
+          {
+            type: "input_text",
+            text: "<environment_context>cwd: /repo</environment_context>\n<permissions instructions>allow</permissions instructions>\nPlease tune batch size",
+          },
+        ],
+      },
+    },
+  ]);
+  // Single-line rollout with no trailing newline.
+  mkdirSync(join(codexDir, "sessions"), { recursive: true });
+  writeFileSync(
+    join(codexDir, "sessions", "single-line.jsonl"),
+    JSON.stringify({
+      timestamp: "2026-12-12T09:10:00Z",
+      type: "session_meta",
+      payload: { id: "codex-single-line", cwd: repo },
+    }),
+  );
+  const { location } = syncRepo(repo, agentDir, { codexDir });
+  const db = openMemoryDb(location.dbPath);
+  t.after(() => db.close());
+  const row = db
+    .prepare("SELECT turn_count, first_user_msg FROM sessions WHERE session_id='codex:codex-inline'")
+    .get() as { turn_count: number; first_user_msg: string };
+  assert.equal(row.turn_count, 1);
+  assert.equal(row.first_user_msg, "Please tune batch size");
+  const entry = db
+    .prepare(
+      "SELECT text_content, is_substantive_user FROM entries WHERE session_id='codex:codex-inline' AND role='user'",
+    )
+    .get() as { text_content: string; is_substantive_user: number };
+  assert.equal(entry.text_content, "Please tune batch size");
+  assert.equal(entry.is_substantive_user, 1);
+  assert.ok(searchMemory(db, { query: "tune batch size", scope: "dialogue" }).length >= 1);
+  assert.equal(
+    (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id='codex:codex-single-line'").get() as { n: number }).n,
+    1,
+  );
 });

@@ -89,6 +89,16 @@ export function readHeadLines(
         // Skip unparseable header lines.
       }
     }
+    if (parsed.length < maxLines && start < data.length) {
+      const trailing = data.subarray(start).toString("utf8").trim();
+      if (trailing) {
+        try {
+          parsed.push(JSON.parse(trailing));
+        } catch {
+          // Ignore an incomplete trailing line.
+        }
+      }
+    }
     return parsed;
   } catch {
     return [];

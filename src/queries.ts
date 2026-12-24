@@ -12,6 +12,7 @@ import { getSourceAdapter } from "./adapters/index.ts";
 import { buildFtsQueryPlans, scopeWeight } from "./fts.ts";
 import {
   firstLine,
+  hashRawLine,
   readRawLineAtOffset,
 } from "./session-parser.ts";
 import {
@@ -885,6 +886,7 @@ export function readSessionEntries(
     error_summary: string;
     byte_offset: number;
     raw_len: number;
+    line_hash: string;
   };
 
   const includeRaw = options.includeRawToolOutput === true;
@@ -897,7 +899,7 @@ export function readSessionEntries(
     if (!Number.isFinite(value)) return 4000;
     return Math.min(32000, Math.max(1, value));
   })();
-  const rawLocatorSelect = "e.byte_offset, e.byte_length AS raw_len";
+  const rawLocatorSelect = "e.byte_offset, e.byte_length AS raw_len, e.line_hash";
   const sessionMetaRow = includeRaw
     ? (db
         .prepare("SELECT file_path, source FROM sessions WHERE session_id = ?")
@@ -1008,17 +1010,28 @@ export function readSessionEntries(
             sessionFilePath !== null
               ? readRawLineAtOffset(sessionFilePath, r.byte_offset, r.raw_len)
               : null;
-          const rawText = rawLine
-            ? sourceAdapter.extractRawToolText(rawLine)
-            : "";
-          if (rawText) {
-            const total = rawText.length;
-            const end = Math.min(total, rawCharOffset + rawCharLimit);
-            content = rawText.slice(rawCharOffset, end);
-            rawTotalChars = total;
-            if (end < total) nextRawCharOffset = end;
+          if (
+            rawLine === null ||
+            (r.line_hash &&
+              hashRawLine(rawLine.trim()) !== r.line_hash)
+          ) {
+            content =
+              "[raw tool output unavailable: source file changed or missing; re-sync to refresh]";
           } else {
-            content = r.error_summary || "(empty tool output)";
+            const rawText = sourceAdapter.extractRawToolText(rawLine);
+            if (rawText.length === 0) {
+              rawTotalChars = 0;
+              content =
+                r.is_error === 1
+                  ? r.error_summary || "(empty tool output)"
+                  : "";
+            } else {
+              const total = rawText.length;
+              const end = Math.min(total, rawCharOffset + rawCharLimit);
+              content = rawText.slice(rawCharOffset, end);
+              rawTotalChars = total;
+              if (end < total) nextRawCharOffset = end;
+            }
           }
         } else if (r.entry_type === "codex_context") {
           content = `[context: ${r.tool_name ?? "codex_context"}, ${r.raw_len} bytes raw; pass include_raw_tool_output=true to inspect]`;

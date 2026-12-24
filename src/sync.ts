@@ -1422,6 +1422,15 @@ function syncProjectMemoryOnDb(
       lastEntryHash: row.last_entry_hash,
     });
   }
+  const existingSessionsById = new Map<string, ExistingSessionInfo>();
+  for (const info of existingSessions.values()) {
+    existingSessionsById.set(info.sessionId, info);
+  }
+
+  const seenFilePaths = new Set<string>();
+  let sessionsSynced = 0;
+  let sessionsSkipped = 0;
+  let sessionsRemoved = 0;
 
   const emptyExternalSummary = (
     incomplete = false,
@@ -1441,7 +1450,11 @@ function syncProjectMemoryOnDb(
     try {
       return fn();
     } catch {
-      return { sessions: [], summary: emptyExternalSummary(true) };
+      return {
+        sessions: [],
+        summary: emptyExternalSummary(true),
+        authoritative: false,
+      };
     }
   };
   const agyDiscovery = discoverSafely(() => discoverAgySessions(location, agyDir));
@@ -1459,11 +1472,110 @@ function syncProjectMemoryOnDb(
   const enabledSources = new Set<SessionSource>(["pi"]);
   if (agyDir) enabledSources.add("agy");
   if (codexDir) enabledSources.add("codex");
+  const authoritativeSources = new Set<SessionSource>(["pi"]);
+  if (agyDiscovery.authoritative) authoritativeSources.add("agy");
+  if (codexDiscovery.authoritative) authoritativeSources.add("codex");
   const incompleteSources = new Set<SessionSource>();
   if (agySummary.incomplete) incompleteSources.add("agy");
   if (codexSummary.incomplete) incompleteSources.add("codex");
+
+  interface PreparedExternalWrite {
+    candidate: ExternalDiscoveryResult["sessions"][number];
+    parsed: ParsedSessionFile;
+    mtimeMs: number;
+    fileSize: number;
+    source: Exclude<SessionSource, "pi">;
+  }
+  const preparedExternal: PreparedExternalWrite[] = [];
+  const prepareExternal = (
+    source: Exclude<SessionSource, "pi">,
+    discovery: ExternalDiscoveryResult,
+    summary: ExternalSourceSyncSummary,
+  ): void => {
+    if (!discovery.authoritative || summary.incomplete) return;
+    const local: PreparedExternalWrite[] = [];
+    for (const candidate of discovery.sessions) {
+      seenFilePaths.add(candidate.filePath);
+      const existingById = existingSessionsById.get(candidate.sessionId);
+      const liveRow = db
+        .prepare("SELECT source FROM sessions WHERE session_id = ?")
+        .get(candidate.sessionId) as { source: string } | undefined;
+      const conflictSource =
+        existingById && existingById.source !== candidate.source
+          ? existingById.source
+          : liveRow && liveRow.source !== candidate.source
+            ? liveRow.source
+            : null;
+      if (conflictSource) {
+        process.stderr.write(
+          `pi-old-school-memory: skipping ${candidate.source} session ${candidate.sessionId}: session_id already belongs to source ${conflictSource}\n`,
+        );
+        summary.skipped++;
+        continue;
+      }
+      let stat;
+      try {
+        stat = statSync(candidate.filePath);
+      } catch (error) {
+        summary.incomplete = true;
+        incompleteSources.add(source);
+        summary.skipped++;
+        local.length = 0;
+        process.stderr.write(
+          `pi-old-school-memory: failed to stat ${candidate.source} session ${candidate.sessionId}: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        return;
+      }
+      const prev = existingSessions.get(candidate.filePath);
+      if (
+        !force &&
+        prev &&
+        prev.sessionId === candidate.sessionId &&
+        prev.source === candidate.source &&
+        prev.mtimeMs === stat.mtimeMs &&
+        prev.fileSize === stat.size
+      ) {
+        sessionsSkipped++;
+        summary.skipped++;
+        continue;
+      }
+      try {
+        const parsed =
+          source === "agy"
+            ? parseAgyTranscriptFile(
+                candidate,
+                candidate.gitBranch ?? location.gitBranch,
+              )
+            : parseCodexRolloutFile(candidate);
+        local.push({
+          candidate,
+          parsed,
+          mtimeMs: stat.mtimeMs,
+          fileSize: stat.size,
+          source,
+        });
+      } catch (error) {
+        summary.incomplete = true;
+        incompleteSources.add(source);
+        summary.skipped++;
+        local.length = 0;
+        process.stderr.write(
+          `pi-old-school-memory: failed to parse ${candidate.source} session ${candidate.sessionId}: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        return;
+      }
+    }
+    preparedExternal.push(...local);
+  };
+
+  prepareExternal("agy", agyDiscovery, agySummary);
+  prepareExternal("codex", codexDiscovery, codexSummary);
+
   const deletableSources = Array.from(enabledSources).filter(
-    (source) => !incompleteSources.has(source),
+    (source) =>
+      source === "pi" ||
+      (authoritativeSources.has(source) &&
+        !incompleteSources.has(source)),
   );
   const deletableSql = deletableSources.map(() => "?").join(", ");
 
@@ -1520,11 +1632,6 @@ function syncProjectMemoryOnDb(
       supersessionCtx.affectedTargets.clear();
     });
   }
-
-  const seenFilePaths = new Set<string>();
-  let sessionsSynced = 0;
-  let sessionsSkipped = 0;
-  let sessionsRemoved = 0;
 
   const pendingWrites: PendingSessionWrite[] = [];
   const flushWrites = (): void => {
@@ -1628,9 +1735,16 @@ function syncProjectMemoryOnDb(
         const collision = db
           .prepare("SELECT source FROM sessions WHERE session_id = ?")
           .get(parsed.sessionId) as { source: string } | undefined;
-        if (collision && collision.source !== "pi") {
+        const snapshotOwner = existingSessionsById.get(parsed.sessionId);
+        const collisionSource =
+          collision && collision.source !== "pi"
+            ? collision.source
+            : snapshotOwner && snapshotOwner.source !== "pi"
+              ? snapshotOwner.source
+              : null;
+        if (collisionSource) {
           process.stderr.write(
-            `pi-old-school-memory: skipping Pi session ${parsed.sessionId}: session_id already belongs to source ${collision.source}\n`,
+            `pi-old-school-memory: skipping Pi session ${parsed.sessionId}: session_id already belongs to source ${collisionSource}\n`,
           );
           sessionsSkipped++;
           continue;
@@ -1653,67 +1767,32 @@ function syncProjectMemoryOnDb(
   }
   flushWrites();
 
-  // Index external clients (Agy + Codex) after Pi worktree scanning.
-  const indexExternal = (
-    source: Exclude<SessionSource, "pi">,
-    discovery: ExternalDiscoveryResult,
-    summary: ExternalSourceSyncSummary,
-  ): void => {
-    const isDeletable = force && deletableSources.includes(source);
-    for (const candidate of discovery.sessions) {
-      let stat;
-      try {
-        stat = statSync(candidate.filePath);
-      } catch {
-        summary.skipped++;
-        continue;
-      }
-      const existingRow = db
-        .prepare("SELECT source FROM sessions WHERE session_id = ?")
-        .get(candidate.sessionId) as { source: string } | undefined;
-      if (existingRow && existingRow.source !== candidate.source) {
-        process.stderr.write(
-          `pi-old-school-memory: skipping ${candidate.source} session ${candidate.sessionId}: session_id already belongs to source ${existingRow.source}
-`,
-        );
-        summary.skipped++;
-        continue;
-      }
-      seenFilePaths.add(candidate.filePath);
-      try {
-        const parsed =
-          candidate.source === "agy"
-            ? parseAgyTranscriptFile(
-                candidate,
-                candidate.gitBranch ?? location.gitBranch,
-              )
-            : parseCodexRolloutFile(candidate);
-        pendingWrites.push({
-          kind: "full",
-          parsed,
-          existing: existingSessions.get(candidate.filePath),
-          branchGuess: candidate.gitBranch ?? location.gitBranch,
-          mtimeMs: stat.mtimeMs,
-          fileSize: stat.size,
-          alreadyCleared: isDeletable,
-        });
-        summary.indexed++;
-        sessionsSynced++;
-        if (pendingWrites.length >= SESSION_BATCH_SIZE) flushWrites();
-      } catch (error) {
-        summary.incomplete = true;
-        incompleteSources.add(source);
-        summary.skipped++;
-        process.stderr.write(
-          `pi-old-school-memory: failed to index ${candidate.source} session ${candidate.sessionId}: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
-      }
+  // Write prepared external sessions after Pi worktree scanning and the force clear.
+  for (const item of preparedExternal) {
+    const liveRow = db
+      .prepare("SELECT source FROM sessions WHERE session_id = ?")
+      .get(item.candidate.sessionId) as { source: string } | undefined;
+    if (liveRow && liveRow.source !== item.source) {
+      process.stderr.write(
+        `pi-old-school-memory: skipping ${item.source} session ${item.candidate.sessionId}: session_id already belongs to source ${liveRow.source}\n`,
+      );
+      (item.source === "agy" ? agySummary : codexSummary).skipped++;
+      continue;
     }
-    flushWrites();
-  };
-
-  indexExternal("agy", agyDiscovery, agySummary);
-  indexExternal("codex", codexDiscovery, codexSummary);
+    pendingWrites.push({
+      kind: "full",
+      parsed: item.parsed,
+      existing: existingSessions.get(item.candidate.filePath),
+      branchGuess: item.candidate.gitBranch ?? location.gitBranch,
+      mtimeMs: item.mtimeMs,
+      fileSize: item.fileSize,
+      alreadyCleared: force && deletableSources.includes(item.source),
+    });
+    (item.source === "agy" ? agySummary : codexSummary).indexed++;
+    sessionsSynced++;
+    if (pendingWrites.length >= SESSION_BATCH_SIZE) flushWrites();
+  }
+  flushWrites();
 
   // Remove sessions whose source JSONL file was deleted from disk
   const currentSessionRows = new Map<
@@ -1733,6 +1812,7 @@ function syncProjectMemoryOnDb(
     if (info.source !== "pi") {
       if (
         !enabledSources.has(info.source) ||
+        !authoritativeSources.has(info.source) ||
         incompleteSources.has(info.source)
       ) {
         continue;

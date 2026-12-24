@@ -116,7 +116,7 @@ export function discoverCodexSessions(
     metadataOnly: 0,
     incomplete: false,
   };
-  if (!codexDir) return { sessions, summary };
+  if (!codexDir) return { sessions, summary, authoritative: false };
 
   const roots = [
     join(codexDir, "sessions"),
@@ -124,8 +124,10 @@ export function discoverCodexSessions(
   ];
   const files: string[] = [];
   let hadError = false;
+  let storeExisted = false;
   for (const root of roots) {
     if (!existsSync(root)) continue;
+    storeExisted = true;
     const listed = listRolloutFiles(root);
     files.push(...listed.files);
     if (listed.error) hadError = true;
@@ -181,7 +183,11 @@ export function discoverCodexSessions(
     });
   }
   summary.indexed = sessions.length;
-  return { sessions, summary };
+  return {
+    sessions,
+    summary,
+    authoritative: storeExisted && !hadError,
+  };
 }
 
 function extractTextBlocks(content: unknown): string[] {
@@ -203,17 +209,29 @@ function extractTextBlocks(content: unknown): string[] {
   return parts;
 }
 
-const TEMPLATE_PREFIXES = [
-  "<environment_context>",
-  "# AGENTS.md instructions",
-  "<INSTRUCTIONS>",
-  "<permissions instructions>",
-  "<collaboration_mode>",
+const XML_TEMPLATE_PATTERNS: readonly RegExp[] = [
+  /^<environment_context>[\s\S]*?<\/environment_context>/,
+  /^<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>/,
+  /^<permissions instructions>[\s\S]*?<\/permissions instructions>/,
+  /^<collaboration_mode>[\s\S]*?<\/collaboration_mode>/,
 ];
 
-function isTemplateBlock(text: string): boolean {
-  const trimmed = text.trimStart();
-  return TEMPLATE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+function stripLeadingCodexTemplates(text: string): string {
+  let rest = text.trimStart();
+  for (;;) {
+    let stripped = false;
+    for (const pattern of XML_TEMPLATE_PATTERNS) {
+      const match = pattern.exec(rest);
+      if (match) {
+        rest = rest.slice(match[0].length).trimStart();
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) break;
+  }
+  if (rest.startsWith("# AGENTS.md instructions")) return "";
+  return rest;
 }
 
 function extractCodexOutputText(output: unknown): string {
@@ -322,9 +340,9 @@ export function parseCodexRolloutFile(
           typeof payload.role === "string" ? payload.role : "";
         const texts = extractTextBlocks(payload.content);
         if (messageRole === "user") {
-          const substantiveBlocks = texts.filter(
-            (text) => text.trim().length > 0 && !isTemplateBlock(text),
-          );
+          const substantiveBlocks = texts
+            .map(stripLeadingCodexTemplates)
+            .filter((text) => text.trim().length > 0);
           const fullText = texts.join("\n").trim();
           const substantiveText = substantiveBlocks.join("\n").trim();
           entryType = "message";
@@ -525,8 +543,15 @@ function reconcileCodexToolCalls(params: {
   const toolEntries = chainRows.filter(
     (row) =>
       row.entryType === "message" &&
-      (row.role === "assistant" || row.role === "toolResult"),
+      ((row.role === "assistant" && row.toolName !== null) ||
+        row.role === "toolResult"),
   );
+  let scanCapExceeded = false;
+  let scanned = toolEntries;
+  if (toolEntries.length > 80) {
+    scanCapExceeded = true;
+    scanned = toolEntries.slice(-80);
+  }
   const emittedCallIds = new Set<string>();
   const openCalls = new Map<
     string,
@@ -535,7 +560,7 @@ function reconcileCodexToolCalls(params: {
   let failureReason: string | null = null;
   let duplicateCallId = false;
 
-  for (const row of toolEntries) {
+  for (const row of scanned) {
     const rawLine = readRawLineAtOffset(
       filePath,
       row.byteOffset,
@@ -607,6 +632,15 @@ function reconcileCodexToolCalls(params: {
       pendingToolCalls: pending,
       warnings: [
         `Codex tool-call reconciliation could not be verified (${failureReason}); inspect raw session evidence before retrying side-effectful operations.`,
+      ],
+    };
+  }
+  if (scanCapExceeded) {
+    return {
+      toolCallState: "unknown",
+      pendingToolCalls: pending,
+      warnings: [
+        "Codex tool-call reconciliation scan window was exceeded; unresolved tool calls may exist outside the last 80 tool entries.",
       ],
     };
   }
