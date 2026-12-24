@@ -6,6 +6,7 @@ import { resolveDbPath } from "./paths.ts";
 import type { GitCommitRecord, ProjectLocation } from "./types.ts";
 
 function runGit(cwd: string, args: string[], timeoutMs = 5000): string | null {
+  if (timeoutMs <= 0) return null;
   try {
     return execFileSync("git", args, {
       cwd,
@@ -84,11 +85,17 @@ export function resolveProjectLocation(
   options?: { timeoutMs?: number },
 ): ProjectLocation {
   const resolvedCwd = resolve(cwd);
-  const timeoutMs = options?.timeoutMs;
+  const deadline =
+    options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : null;
+  const gitTimeout = (): number | undefined => {
+    if (deadline === null) return undefined;
+    const remaining = deadline - Date.now();
+    return remaining <= 0 ? 0 : Math.max(1, remaining);
+  };
   const commonDirRaw = runGit(
     resolvedCwd,
     ["rev-parse", "--git-common-dir"],
-    timeoutMs,
+    gitTimeout(),
   );
 
   if (!commonDirRaw) {
@@ -108,7 +115,7 @@ export function resolveProjectLocation(
   const topLevelRaw = runGit(
     resolvedCwd,
     ["rev-parse", "--show-toplevel"],
-    timeoutMs,
+    gitTimeout(),
   );
   const gitTopLevel = topLevelRaw ? resolve(resolvedCwd, topLevelRaw.trim()) : null;
 
@@ -121,14 +128,14 @@ export function resolveProjectLocation(
   const porcelainZ = runGit(
     resolvedCwd,
     ["worktree", "list", "--porcelain", "-z"],
-    timeoutMs,
+    gitTimeout(),
   );
   const porcelain =
     porcelainZ ??
     runGit(
       resolvedCwd,
       ["worktree", "list", "--porcelain"],
-      timeoutMs,
+      gitTimeout(),
     );
   const parsed = porcelain
     ? parseWorktreePorcelain(porcelain)
@@ -141,7 +148,7 @@ export function resolveProjectLocation(
   const currentBranch = parsed.branches.has(currentRoot)
     ? (parsed.branches.get(currentRoot) ?? null)
     : (() => {
-        const raw = readCurrentBranch(resolvedCwd);
+        const raw = readCurrentBranch(resolvedCwd, gitTimeout());
         return raw && !raw.startsWith("detached@") ? raw : null;
       })();
 
@@ -187,7 +194,7 @@ function findGitDir(startCwd: string): string | null {
   }
 }
 
-export function readCurrentBranch(cwd: string): string | null {
+export function readCurrentBranch(cwd: string, timeoutMs?: number): string | null {
   if (!process.env.GIT_DIR) {
     const gitDir = findGitDir(cwd);
     if (gitDir) {
@@ -204,10 +211,10 @@ export function readCurrentBranch(cwd: string): string | null {
     }
   }
 
-  const branchRaw = runGit(cwd, ["symbolic-ref", "--short", "HEAD"]);
+  const branchRaw = runGit(cwd, ["symbolic-ref", "--short", "HEAD"], timeoutMs);
   if (branchRaw) return branchRaw.trim() || null;
 
-  const detachedRaw = runGit(cwd, ["rev-parse", "--short", "HEAD"]);
+  const detachedRaw = runGit(cwd, ["rev-parse", "--short", "HEAD"], timeoutMs);
   return detachedRaw ? `detached@${detachedRaw.trim()}` : null;
 }
 

@@ -289,7 +289,6 @@ function verifyToolEntry(
 }
 
 function reconcileToolCalls(params: {
-  db: DatabaseSync;
   sessionId: string;
   filePath: string;
   chainRows: EntryRow[];
@@ -299,7 +298,7 @@ function reconcileToolCalls(params: {
   toolCallState: ToolCallState;
   pendingToolCalls: PendingToolCallRef[];
 } {
-  const { db, sessionId, filePath, chainRows, warnings, state } = params;
+  const { sessionId, filePath, chainRows, warnings, state } = params;
   if (chainRows.length > 0 && !existsSync(filePath)) {
     state.degraded = true;
     warnings.push(
@@ -322,25 +321,31 @@ function reconcileToolCalls(params: {
     scanned = toolEntries.slice(-80);
   }
 
-  const callById = new Map<string, PendingToolCallRef>();
-  const returned = new Set<string>();
+  const emittedCallIds = new Set<string>();
+  const openCalls = new Map<string, PendingToolCallRef>();
   let failureReason: string | null = null;
+  let duplicateCallId = false;
   for (const row of scanned) {
     const verified = verifyToolEntry(row, filePath);
     for (const call of verified.calls) {
-      callById.set(call.callId, call);
+      if (emittedCallIds.has(call.callId)) {
+        duplicateCallId = true;
+      }
+      emittedCallIds.add(call.callId);
+      openCalls.set(call.callId, call);
     }
     for (const id of verified.returned) {
-      returned.add(id);
+      openCalls.delete(id);
     }
     if (!verified.ok && failureReason === null) {
       failureReason = verified.reason;
     }
   }
+  if (duplicateCallId) {
+    failureReason = "duplicate toolCall id";
+  }
 
-  const pending = Array.from(callById.values()).filter(
-    (call) => !returned.has(call.callId),
-  );
+  const pending = Array.from(openCalls.values());
 
   if (failureReason !== null) {
     warnings.push(
@@ -364,8 +369,6 @@ function reconcileToolCalls(params: {
     return { toolCallState: "pending", pendingToolCalls: pending };
   }
 
-  // Keep the db parameter deliberately unused: reconciliation reads raw logs only.
-  void db;
   return { toolCallState: "settled", pendingToolCalls: [] };
 }
 
@@ -401,7 +404,7 @@ function rankAndValidateChain(params: {
          JOIN entries e ON e.session_id = ? AND e.entry_id = c.entry_id
          ORDER BY c.depth ASC`,
       )
-      .all(sessionId, entryId, sessionId, maxRows + 1, sessionId) as Array<
+      .all(sessionId, entryId, sessionId, maxRows + 1, sessionId) as unknown as Array<
       EntryRow & { depth: number }
     >;
     if (chainRows.length === 0) {
@@ -476,17 +479,7 @@ function buildSelectedSession(params: {
   const chainRows = chain.rows;
   const chainEntryIds = new Set(chainRows.map((row) => row.entry_id));
 
-  const allowedRows = chainRows.filter(
-    (row) =>
-      (row.entry_type === "message" &&
-        (row.role === "user" ||
-          row.role === "assistant" ||
-          row.role === "toolResult")) ||
-      (row.entry_type === "compaction" && row.role === "summary"),
-  );
-
   const toolState = reconcileToolCalls({
-    db,
     sessionId: session.session_id,
     filePath: session.file_path,
     chainRows,
@@ -494,19 +487,22 @@ function buildSelectedSession(params: {
     state,
   });
 
-  const messageRows = allowedRows.filter((row) => row.entry_type === "message");
+  const messageRows = chainRows.filter(
+    (row) =>
+      row.entry_type === "message" &&
+      (row.role === "user" ||
+        row.role === "assistant" ||
+        row.role === "toolResult"),
+  );
   const userIndexes: number[] = [];
-  for (let i = 0; i < allowedRows.length; i++) {
-    const row = allowedRows[i]!;
-    if (row.entry_type === "message" && row.role === "user") {
-      userIndexes.push(i);
-    }
+  for (let i = 0; i < messageRows.length; i++) {
+    if (messageRows[i]!.role === "user") userIndexes.push(i);
   }
   let sliceStart = 0;
   if (userIndexes.length >= turns) {
     sliceStart = userIndexes[userIndexes.length - turns]!;
   }
-  let tailRows = allowedRows.slice(sliceStart);
+  let tailRows = messageRows.slice(sliceStart);
   if (tailRows.length > maxEntries) {
     tailRows = tailRows.slice(tailRows.length - maxEntries);
     truncatedRef.value = true;
@@ -693,7 +689,7 @@ function buildSelectedSession(params: {
   };
   let trimmed = false;
   while (measure() > maxChars) {
-    if (tail.length > 0) {
+    if (tail.length > 1) {
       tail.shift();
       trimmed = true;
       continue;
@@ -705,6 +701,11 @@ function buildSelectedSession(params: {
     }
     if (abandonedBranchSummaries.length > 0) {
       abandonedBranchSummaries.pop();
+      trimmed = true;
+      continue;
+    }
+    if (tail.length === 1) {
+      tail.shift();
       trimmed = true;
       continue;
     }
@@ -746,9 +747,6 @@ function buildSelectedSession(params: {
     abandonedBranchSummaries,
     tail,
   };
-
-  // messageRows is intentionally consulted through allowedRows; kept for clarity.
-  void messageRows;
 
   return { selected, notes };
 }
@@ -797,7 +795,13 @@ export function buildResume(
   const finalize = (
     partial: Omit<
       ResumeResult,
-      "dbPath" | "isGitRepo" | "targetCwd" | "currentBranch" | "workspaceNow" | "evidenceNotice"
+      | "dbPath"
+      | "isGitRepo"
+      | "targetCwd"
+      | "currentBranch"
+      | "workspaceNow"
+      | "warnings"
+      | "evidenceNotice"
     >,
     selectedForWorktreeCheck?: ResumeSelectedSession,
   ): ResumeResult => {
@@ -846,7 +850,15 @@ export function buildResume(
     });
   };
 
-  if (options.entryId && !options.sessionId) {
+  if (options.sessionId !== undefined && !options.sessionId.trim()) {
+    stateRef.degraded = true;
+    return failEarly("degraded", "session_id cannot be empty.");
+  }
+  if (options.entryId !== undefined && !options.entryId.trim()) {
+    stateRef.degraded = true;
+    return failEarly("degraded", "entry_id cannot be empty.");
+  }
+  if (options.entryId !== undefined && options.sessionId === undefined) {
     stateRef.degraded = true;
     return failEarly(
       "degraded",
@@ -885,7 +897,7 @@ export function buildResume(
     return { kind: "prefix", matches };
   };
 
-  if (options.sessionId) {
+  if (options.sessionId !== undefined) {
     const found = selectSessionById(options.sessionId);
     if (!found.row) {
       const matches = found.matches ?? [];
@@ -960,12 +972,13 @@ export function buildResume(
            AND e.is_active_branch = 1
            AND e.entry_type = 'message'
            AND e.role = 'user'
-           AND trim(e.text_content) != ''
+           AND trim(
+             replace(replace(replace(e.text_content, char(9), ''), char(10), ''), char(13), '')
+           ) != ''
        )
        AND s.cwd NOT LIKE '%/.raft/agents/%'
        ${excludeSql}
-       ORDER BY COALESCE(s.ended_at, s.started_at) DESC
-       LIMIT 500`,
+       ORDER BY COALESCE(s.ended_at, s.started_at) DESC`,
     )
     .all(...excludeIds) as unknown as SessionRow[];
 
@@ -1008,62 +1021,87 @@ export function buildResume(
   };
   const branchMatches = (row: SessionRow): boolean =>
     location.gitBranch !== null && row.git_branch === location.gitBranch;
+  const lastActivityMs = (row: SessionRow): number | null =>
+    parseTimestampMs(row.ended_at ?? row.started_at);
+  const affinityBonusMs = (row: SessionRow): number => {
+    const tier = cwdTier(row.cwd);
+    const cwdBonus = tier === 0 ? 60 * 60 * 1000 : tier === 1 ? 30 * 60 * 1000 : 0;
+    const branchBonus = branchMatches(row) ? 60 * 60 * 1000 : 0;
+    return cwdBonus + branchBonus;
+  };
+  const effectiveScoreMs = (row: SessionRow): number =>
+    (lastActivityMs(row) ?? Number.NEGATIVE_INFINITY) + affinityBonusMs(row);
 
   const ranked = [...sameWorktree].sort((a, b) => {
-    const tierDiff = cwdTier(a.cwd) - cwdTier(b.cwd);
-    if (tierDiff !== 0) return tierDiff;
-    const branchDiff = Number(branchMatches(b)) - Number(branchMatches(a));
-    if (branchDiff !== 0) return branchDiff;
-    const aLast = a.ended_at ?? a.started_at ?? "";
-    const bLast = b.ended_at ?? b.started_at ?? "";
-    const timeDiff = bLast.localeCompare(aLast);
-    if (timeDiff !== 0) return timeDiff;
+    const scoreDiff = effectiveScoreMs(b) - effectiveScoreMs(a);
+    if (scoreDiff !== 0) return scoreDiff;
+    const aLast = lastActivityMs(a) ?? Number.NEGATIVE_INFINITY;
+    const bLast = lastActivityMs(b) ?? Number.NEGATIVE_INFINITY;
+    if (aLast !== bLast) return bLast - aLast;
     return a.session_id.localeCompare(b.session_id);
   });
 
   const top = ranked[0]!;
-  const second = ranked[1];
-  if (second) {
-    const topStart = parseTimestampMs(top.started_at);
-    const topEnd = parseTimestampMs(top.ended_at);
-    const secondStart = parseTimestampMs(second.started_at);
-    const secondEnd = parseTimestampMs(second.ended_at);
+  const conflictReasons = new Map<string, string>();
+  const conflicts: SessionRow[] = [];
+  const topStart = parseTimestampMs(top.started_at);
+  const topEnd = parseTimestampMs(top.ended_at);
+  const topLast = lastActivityMs(top);
+  for (const other of ranked.slice(1)) {
+    const otherStart = parseTimestampMs(other.started_at);
+    const otherEnd = parseTimestampMs(other.ended_at);
     const overlaps =
       topStart !== null &&
       topEnd !== null &&
-      secondStart !== null &&
-      secondEnd !== null &&
-      topStart < secondEnd &&
-      secondStart < topEnd;
+      otherStart !== null &&
+      otherEnd !== null &&
+      topStart < otherEnd &&
+      otherStart < topEnd;
     const sameTier =
-      cwdTier(top.cwd) === cwdTier(second.cwd) &&
-      branchMatches(top) === branchMatches(second);
-    const topLast = parseTimestampMs(top.ended_at ?? top.started_at);
-    const secondLast = parseTimestampMs(second.ended_at ?? second.started_at);
+      cwdTier(top.cwd) === cwdTier(other.cwd) &&
+      branchMatches(top) === branchMatches(other);
+    const otherLast = lastActivityMs(other);
     const tied =
       sameTier &&
       topLast !== null &&
-      secondLast !== null &&
-      Math.abs(topLast - secondLast) <= 5 * 60 * 1000;
+      otherLast !== null &&
+      Math.abs(topLast - otherLast) <= 5 * 60 * 1000;
     if (overlaps || tied) {
-      warnings.push(
-        "Multiple concurrent or tied sessions in this worktree; pass session_id to choose one.",
+      conflicts.push(other);
+      conflictReasons.set(
+        other.session_id,
+        overlaps
+          ? "concurrent active window overlap"
+          : "tied recent session in same worktree",
       );
-      return finalize({
-        state: "ambiguous",
-        candidates: ranked.slice(0, 3).map((row, index) => {
-          const reason =
-            index < 2
-              ? overlaps
-                ? "concurrent active window overlap"
-                : "tied recent session in same worktree"
-              : "same worktree recent session";
-          return candidateFromRow(row, reason);
-        }),
-        notes: [],
-        truncated: false,
-      });
     }
+  }
+  if (conflicts.length > 0) {
+    warnings.push(
+      "Multiple concurrent or tied sessions in this worktree; pass session_id to choose one.",
+    );
+    const ordered: SessionRow[] = [top, ...conflicts];
+    for (const row of ranked) {
+      if (ordered.length >= 3) break;
+      if (!ordered.some((picked) => picked.session_id === row.session_id)) {
+        ordered.push(row);
+      }
+    }
+    const topConflictReason = conflictReasons.get(conflicts[0]!.session_id) ??
+      "same worktree concurrent or tied session";
+    return finalize({
+      state: "ambiguous",
+      candidates: ordered.slice(0, 3).map((row) => {
+        const reason =
+          row.session_id === top.session_id
+            ? topConflictReason
+            : conflictReasons.get(row.session_id) ??
+              "same worktree recent session";
+        return candidateFromRow(row, reason);
+      }),
+      notes: [],
+      truncated: false,
+    });
   }
 
   const baseReason = branchMatches(top)

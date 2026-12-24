@@ -47,7 +47,7 @@ function git(cwd: string, args: string[], extraEnv: Record<string, string> = {})
 
 function sandbox(
   t: TestContext,
-  opts: { git?: boolean; prefix?: string } = {},
+  opts: { git?: boolean; prefix?: string; repoName?: string } = {},
 ) {
   const root = realpathSync(
     mkdtempSync(join(tmpdir(), opts.prefix ?? "pi-mem-p0-")),
@@ -56,7 +56,7 @@ function sandbox(
   const home = join(root, "home");
   const agentDir = join(home, ".pi", "agent");
   mkdirSync(agentDir, { recursive: true });
-  const repo = join(root, "repo");
+  const repo = join(root, opts.repoName ?? "repo");
   mkdirSync(repo, { recursive: true });
   if (opts.git !== false) {
     git(repo, ["init", "-q", "-b", "main"]);
@@ -321,6 +321,7 @@ test("exact tool-call accounting matches call ids, order, clipping, errors, and 
     records: (cwd: string) => unknown[];
     expectState: "pending" | "settled" | "unknown";
     expectPending?: string[];
+    expectWarning?: RegExp;
     maxEntries?: number;
   }> = [
     {
@@ -386,6 +387,19 @@ test("exact tool-call accounting matches call ids, order, clipping, errors, and 
       expectPending: ["x"],
       maxEntries: 2,
     },
+    {
+      name: "duplicate toolCall id becomes unknown",
+      records: (cwd) => [
+        header("s6", cwd, "2026-12-12T09:00:00Z"),
+        user("u1", null, "run tools", "2026-12-12T09:01:00Z"),
+        assistant("a1", "u1", "", "2026-12-12T09:02:00Z", [{ id: "x", name: "bash" }]),
+        toolResult("r1", "a1", "x", "bash", "ok", "2026-12-12T09:03:00Z"),
+        assistant("a2", "r1", "", "2026-12-12T09:04:00Z", [{ id: "x", name: "bash" }]),
+      ],
+      expectState: "unknown",
+      expectPending: ["x"],
+      expectWarning: /duplicate toolCall id/i,
+    },
   ];
 
   for (const testCase of cases) {
@@ -411,6 +425,12 @@ test("exact tool-call accounting matches call ids, order, clipping, errors, and 
       testCase.expectPending ?? [],
       testCase.name,
     );
+    if (testCase.expectWarning) {
+      assert.ok(
+        result.warnings.some((warning) => testCase.expectWarning!.test(warning)),
+        testCase.name,
+      );
+    }
     assert.doesNotMatch(JSON.stringify(result), /SECRET_X|SECRET_Y|RAW_OUTPUT_X/, testCase.name);
   }
 
@@ -527,7 +547,7 @@ test("unified chain honors explicit anchors, separates branch summaries, and tag
   assert.equal(anchored.selected?.chainSource, "explicit_entry_ancestors");
   assert.equal(anchored.selected?.compactionSummary?.entryId, "comp-old");
   assert.equal(anchored.selected?.compactionSummary?.excerpt, "old compaction summary");
-  assert.ok(anchored.selected?.tail.some((item) => item.entryId === "comp-old"));
+  assert.ok(!anchored.selected?.tail.some((item) => item.entryId === "comp-old"));
   assert.ok(anchored.selected?.tail.some((item) => item.entryId === "u1"));
   assert.ok(!anchored.selected?.tail.some((item) => item.entryId === "u2"));
   assert.ok(!anchored.selected?.tail.some((item) => item.entryId === "a2"));
@@ -542,8 +562,38 @@ test("unified chain honors explicit anchors, separates branch summaries, and tag
   assert.ok(!anchoredAbandoned.selected?.tail.some((item) => item.entryId === "u2"));
 });
 
+test("compaction stays in compactionSummary and never duplicates into tail", (t) => {
+  const { repo, agentDir } = sandbox(t, { prefix: "pi-mem-p0-compact-" });
+  writeSession(repo, agentDir, "session", [
+    header("comp-tail", repo, "2026-12-12T09:00:00Z"),
+    user("u1", null, "goal", "2026-12-12T09:01:00Z"),
+    assistant("a1", "u1", "answer", "2026-12-12T09:02:00Z"),
+    {
+      type: "compaction",
+      id: "c1",
+      parentId: "a1",
+      timestamp: "2026-12-12T09:03:00Z",
+      summary: "COMPACT_SUMMARY_ONLY",
+    },
+  ]);
+  const { location, db } = syncOpen(repo, agentDir, t);
+  const result = buildResume(db, location, {
+    sessionId: "comp-tail",
+    maxEntries: 1,
+    includeWorkspace: false,
+  });
+  assert.equal(result.selected?.tail.length, 1);
+  assert.equal(result.selected?.tail[0]?.entryId, "a1");
+  assert.equal(result.selected?.tail[0]?.entryType, "message");
+  assert.equal(result.selected?.compactionSummary?.entryId, "c1");
+  assert.equal(result.selected?.compactionSummary?.excerpt, "COMPACT_SUMMARY_ONLY");
+  assert.ok(
+    !result.selected?.tail.some((item) => item.entryId === "c1" || item.entryType === "compaction"),
+  );
+});
+
 test("candidate selection partitions worktrees before limits, resolves concurrency, and degrades explicitly", (t) => {
-  // >30 newer other-worktree sessions do not evict the local session.
+  // 505 newer other-worktree sessions do not evict the local session.
   {
     const { repo, agentDir } = sandbox(t, { prefix: "pi-mem-p0-many-" });
     const other = join(repo, "..", "other-wt");
@@ -553,8 +603,8 @@ test("candidate selection partitions worktrees before limits, resolves concurren
       user("u1", null, "local task", "2026-01-01T08:01:00Z"),
       assistant("a1", "u1", "local work", "2026-01-01T08:02:00Z"),
     ]);
-    for (let i = 0; i < 35; i++) {
-      const id = `other-${String(i).padStart(2, "0")}`;
+    for (let i = 0; i < 505; i++) {
+      const id = `other-${String(i).padStart(3, "0")}`;
       writeSession(other, agentDir, `2026-12-12_${id}`, [
         header(id, other, `2026-12-12T10:${String(i % 60).padStart(2, "0")}:00Z`),
         user(`${id}-u1`, null, `other task ${i}`, `2026-12-12T10:30:00Z`),
@@ -628,6 +678,57 @@ test("candidate selection partitions worktrees before limits, resolves concurren
     assert.equal(result.selected, undefined);
   }
 
+  // 3-window overlap detects a non-adjacent overlapping session.
+  {
+    const { repo, agentDir } = sandbox(t, { prefix: "pi-mem-p0-three-" });
+    const sub = join(repo, "sub");
+    mkdirSync(sub, { recursive: true });
+    simpleSession(repo, agentDir, "win-s", "2026-12-12T10:00:00Z", "task s", "2026-12-12T11:00:00Z");
+    simpleSession(repo, agentDir, "win-b", "2026-12-12T08:00:00Z", "task b", "2026-12-12T09:00:00Z");
+    writeSession(repo, agentDir, "2026-12-12_win-c", [
+      header("win-c", sub, "2026-12-12T07:00:00Z"),
+      user("win-c-u1", null, "task c", "2026-12-12T07:01:00Z"),
+      assistant("win-c-a1", "win-c-u1", "working c", "2026-12-12T10:30:00Z"),
+    ]);
+    const { location, db } = syncOpen(repo, agentDir, t);
+    const result = buildResume(db, location, { includeWorkspace: false });
+    assert.equal(result.state, "ambiguous");
+    assert.equal(result.selected, undefined);
+    assert.deepEqual(result.notes, []);
+    const ids = result.candidates.map((candidate) => candidate.sessionId);
+    assert.equal(ids[0], "win-s");
+    assert.ok(ids.includes("win-c"));
+  }
+
+  // Bounded affinity bonuses let a fresh drifted-branch/subdir session beat an old exact session.
+  {
+    const { repo, agentDir } = sandbox(t, { prefix: "pi-mem-p0-rank-" });
+    const sub = join(repo, "sub");
+    mkdirSync(sub, { recursive: true });
+    writeSession(repo, agentDir, "2026-12-12_old-exact", [
+      header("old-exact", repo, "2026-12-12T09:50:00Z"),
+      user("old-u1", null, "old task", "2026-12-12T09:50:00Z"),
+      assistant("old-a1", "old-u1", "old work", "2026-12-12T10:00:00Z"),
+    ]);
+    writeSession(repo, agentDir, "2026-12-15_fresh-drift", [
+      header("fresh-drift", sub, "2026-12-15T09:50:00Z"),
+      user("fresh-u1", null, "fresh task", "2026-12-15T09:50:00Z"),
+      assistant("fresh-a1", "fresh-u1", "fresh work", "2026-12-15T09:55:00Z"),
+    ]);
+    const { location, db } = syncOpen(repo, agentDir, t);
+    db.prepare("UPDATE sessions SET git_branch = ? WHERE session_id = ?").run(
+      "main",
+      "old-exact",
+    );
+    db.prepare("UPDATE sessions SET git_branch = ? WHERE session_id = ?").run(
+      "feature",
+      "fresh-drift",
+    );
+    const result = buildResume(db, location, { includeWorkspace: false });
+    assert.equal(result.state, "ready");
+    assert.equal(result.selected?.sessionId, "fresh-drift");
+  }
+
   // Only other-worktree sessions -> ambiguous with reasons, no notes body.
   {
     const { repo, agentDir } = sandbox(t, { prefix: "pi-mem-p0-other-" });
@@ -663,6 +764,11 @@ test("candidate selection partitions worktrees before limits, resolves concurren
       user("u1", null, "   ", "2026-12-12T09:01:00Z"),
       assistant("a1", "u1", "assistant only", "2026-12-12T09:02:00Z"),
     ]);
+    writeSession(repo, agentDir, "2026-12-12_empty-tabs", [
+      header("empty-tabs", repo, "2026-12-12T09:00:00Z"),
+      user("u1", null, "\t\n\r", "2026-12-12T09:01:00Z"),
+      assistant("a1", "u1", "assistant only", "2026-12-12T09:02:00Z"),
+    ]);
     const { location, db } = syncOpen(repo, agentDir, t);
     const result = buildResume(db, location, { includeWorkspace: false });
     assert.equal(result.state, "empty");
@@ -676,6 +782,33 @@ test("candidate selection partitions worktrees before limits, resolves concurren
     simpleSession(repo, agentDir, "real-sess", "2026-12-12T09:00:00Z", "real task", "2026-12-12T09:10:00Z");
     simpleSession(repo, agentDir, "real-other", "2026-12-12T09:00:00Z", "other real task", "2026-12-12T09:08:00Z");
     const { location, db } = syncOpen(repo, agentDir, t);
+    const emptySession = buildResume(db, location, {
+      sessionId: "",
+      includeWorkspace: false,
+    });
+    assert.equal(emptySession.state, "degraded");
+    assert.equal(emptySession.selected, undefined);
+    assert.deepEqual(emptySession.notes, []);
+    assert.ok(emptySession.warnings.includes("session_id cannot be empty."));
+
+    const emptyEntry = buildResume(db, location, {
+      entryId: "",
+      includeWorkspace: false,
+    });
+    assert.equal(emptyEntry.state, "degraded");
+    assert.equal(emptyEntry.selected, undefined);
+    assert.deepEqual(emptyEntry.notes, []);
+    assert.ok(emptyEntry.warnings.includes("entry_id cannot be empty."));
+
+    const emptyEntryWithSession = buildResume(db, location, {
+      sessionId: "real-sess",
+      entryId: "",
+      includeWorkspace: false,
+    });
+    assert.equal(emptyEntryWithSession.state, "degraded");
+    assert.equal(emptyEntryWithSession.selected, undefined);
+    assert.ok(emptyEntryWithSession.warnings.includes("entry_id cannot be empty."));
+
     const missing = buildResume(db, location, {
       sessionId: "missing-id",
       includeWorkspace: false,
@@ -814,6 +947,17 @@ test("L0 sanitizes dynamic fields before truncation, omits raw first user text, 
     "RAW_FIRST_USER_MSG_3",
     "2026-12-12T09:04:00Z",
   );
+  insertSession.run(
+    "bad-date-sess",
+    "/tmp/project",
+    "/tmp/project/s4.jsonl",
+    "main",
+    "bad date name",
+    "<demo>",
+    "2026-12-12T09:03:00Z",
+    "RAW_FIRST_USER_MSG_4",
+    "2026-12-12T09:03:00Z",
+  );
   const insertNote = db.prepare(
     `INSERT INTO milestones (
       milestone_id, kind, timestamp, session_id, entry_id, git_branch,
@@ -836,6 +980,14 @@ test("L0 sanitizes dynamic fields before truncation, omits raw first user text, 
     'decision {"password":"DEMO"}',
     "summary",
   );
+  insertNote.run(
+    "ms-bad-date",
+    "decision",
+    "<demo>",
+    "main",
+    "BAD_DATE_NOTE",
+    "summary",
+  );
   const location = {
     cwd: "/tmp/project",
     isGitRepo: true,
@@ -854,6 +1006,8 @@ test("L0 sanitizes dynamic fields before truncation, omits raw first user text, 
   assert.doesNotMatch(l0, /<system_message>/);
   assert.doesNotMatch(l0, /DEMO/);
   assert.doesNotMatch(l0, /RAW_FIRST_USER_MSG/);
+  assert.doesNotMatch(l0, /<demo>/);
+  assert.match(l0, /- unknown bad-date-sess/);
   assert.match(l0, /\(redacted\)/);
   assert.match(l0, /\(untitled\)/);
 
@@ -955,6 +1109,20 @@ test("/memory-resume is UI-only and excludes custom_message entries", async (t) 
   assert.equal(parsed.selected.sessionId, "ui-sess");
   assert.equal(sentMessages.length, 0);
   assert.equal(appendedEntries.length, 0);
+
+  const emptyTool = await tools.get("memory_resume")!.execute(
+    "tc-empty",
+    { session_id: "", include_workspace: false },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const emptyParsed = JSON.parse(emptyTool.content[0]!.text);
+  assert.equal(emptyParsed.state, "degraded");
+  assert.equal(emptyParsed.selected, undefined);
+  assert.ok(emptyParsed.warnings.includes("session_id cannot be empty."));
+  assert.equal(sentMessages.length, 0);
+  assert.equal(appendedEntries.length, 0);
 });
 
 test("CLI resume and fail-open read-only context --hook", (t) => {
@@ -1051,6 +1219,16 @@ test("CLI resume and fail-open read-only context --hook", (t) => {
     assert.equal(resumeJson.selected.sessionId, "hook-sess");
     assert.match(resumeJson.evidenceNotice, /pi-old-school-memory read/);
 
+    const emptySessionCli = runCli(
+      ["resume", "--session", "", "--no-workspace"],
+      { cwd: repo, env },
+    );
+    assert.equal(emptySessionCli.status, 0);
+    const emptySessionJson = JSON.parse(emptySessionCli.stdout);
+    assert.equal(emptySessionJson.state, "degraded");
+    assert.equal(emptySessionJson.selected, undefined);
+    assert.ok(emptySessionJson.warnings.includes("session_id cannot be empty."));
+
     const tooSmall = runCli(["context", "--max-chars", "1"], { cwd: repo, env });
     assert.equal(tooSmall.status, 1);
     assert.match(tooSmall.stderr, /--max-chars is too small/);
@@ -1084,5 +1262,109 @@ test("CLI resume and fail-open read-only context --hook", (t) => {
     checkDb.close();
     assert.equal(version.user_version, 3);
     assert.equal(statSync(location.dbPath).mtimeMs, mtimeBefore);
+  }
+});
+
+
+test("CLI hook command detection, URI escaping, shared timeout, and live WAL", (t) => {
+  // pin text containing --hook is a normal command, not hook mode.
+  {
+    const { repo, env } = sandbox(t, { prefix: "pi-mem-p0-pin-hook-" });
+    const res = runCli(["pin", "note", "fix --hook behavior", "--agent", "agy"], {
+      cwd: repo,
+      env,
+    });
+    assert.equal(res.status, 0);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.pinned, true);
+    assert.equal(parsed.kind, "note");
+    const search = runCli(["search", "fix --hook behavior", "--scope", "note"], {
+      cwd: repo,
+      env,
+    });
+    assert.equal(search.status, 0);
+    const hits = JSON.parse(search.stdout);
+    assert.equal(hits.length, 1);
+  }
+
+  // DB path containing # and ? works in hook mode.
+  {
+    const { repo, agentDir, env } = sandbox(t, {
+      prefix: "pi-mem-p0-uri-",
+      repoName: "repo#one?two",
+    });
+    simpleSession(repo, agentDir, "uri-sess", "2026-12-12T09:00:00Z", "uri task", "2026-12-12T09:10:00Z");
+    const { location } = syncProjectMemory({ cwd: repo, agentDir, syncGit: false });
+    assert.ok(location.dbPath.includes("#"));
+    assert.ok(location.dbPath.includes("?"));
+    const res = runCli(["context", "--hook", "--client", "agy"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ cwd: repo }),
+    });
+    assert.equal(res.status, 0);
+    assert.equal(res.stderr, "");
+    const parsed = JSON.parse(res.stdout);
+    const injected = parsed.injectSteps[0].systemMessage.systemMessage as string;
+    assert.ok(injected.includes("uri-sess"));
+  }
+
+  // Timeout env var forces clean fail-open output.
+  {
+    const { repo, agentDir, env } = sandbox(t, { prefix: "pi-mem-p0-timeout-" });
+    simpleSession(repo, agentDir, "timeout-sess", "2026-12-12T09:00:00Z", "task", "2026-12-12T09:10:00Z");
+    syncProjectMemory({ cwd: repo, agentDir, syncGit: false });
+    const zeroEnv = { ...env, PI_MEMORY_HOOK_TIMEOUT_MS: "0" };
+    const agy = runCli(["context", "--hook", "--client", "agy"], {
+      cwd: repo,
+      env: zeroEnv,
+      input: JSON.stringify({ cwd: repo }),
+    });
+    assert.equal(agy.status, 0);
+    assert.equal(agy.stdout, "{}\n");
+    const codex = runCli(["context", "--hook", "--client", "codex"], {
+      cwd: repo,
+      env: zeroEnv,
+      input: JSON.stringify({ cwd: repo }),
+    });
+    assert.equal(codex.status, 0);
+    assert.equal(codex.stdout, "");
+  }
+
+  // Active writer with an uncheckpointed committed row is readable by hook.
+  {
+    const { repo, agentDir, env } = sandbox(t, { prefix: "pi-mem-p0-wal-" });
+    simpleSession(repo, agentDir, "wal-sess", "2026-12-12T09:00:00Z", "task", "2026-12-12T09:10:00Z");
+    const { location } = syncProjectMemory({ cwd: repo, agentDir, syncGit: false });
+    const writer = new DatabaseSync(location.dbPath);
+    try {
+      writer.exec("PRAGMA journal_mode = WAL;");
+      writer
+        .prepare(
+          `INSERT INTO milestones (
+            milestone_id, kind, timestamp, session_id, entry_id, git_branch,
+            commit_sha, title, summary, files_json, status, supersedes_id
+          ) VALUES (?, 'decision', ?, NULL, NULL, 'main', NULL, ?, ?, '[]', 'active', NULL)`,
+        )
+        .run(
+          "wal-live-note",
+          new Date().toISOString(),
+          "[decision] WAL_LIVE_NOTE",
+          "WAL_LIVE_NOTE",
+        );
+      assert.ok(existsSync(`${location.dbPath}-wal`));
+      const res = runCli(["context", "--hook", "--client", "agy"], {
+        cwd: repo,
+        env,
+        input: JSON.stringify({ cwd: repo }),
+      });
+      assert.equal(res.status, 0);
+      assert.equal(res.stderr, "");
+      const parsed = JSON.parse(res.stdout);
+      const injected = parsed.injectSteps[0].systemMessage.systemMessage as string;
+      assert.ok(injected.includes("WAL_LIVE_NOTE"));
+    } finally {
+      writer.close();
+    }
   }
 });

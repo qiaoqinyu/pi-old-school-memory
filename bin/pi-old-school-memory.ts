@@ -10,6 +10,7 @@
  */
 import { existsSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
   buildL0PromptContext,
@@ -111,6 +112,63 @@ function emitHookSkip(client: MemoryClient): void {
   if (client === "agy") process.stdout.write("{}\n");
 }
 
+const VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-C",
+  "--project-dir",
+  "--branch",
+  "--file",
+  "--since",
+  "--until",
+  "--limit",
+  "--scope",
+  "--session",
+  "--queries",
+  "--q",
+  "--entry",
+  "--from",
+  "--to",
+  "--window",
+  "--mode",
+  "--max-rows",
+  "--agent",
+  "--files",
+  "--supersedes",
+  "--status",
+  "--client",
+  "--max-chars",
+  "--turns",
+  "--exclude-session",
+]);
+
+/** Hook mode only applies to the `context` subcommand with a flag-shaped --hook. */
+function isHookInvocation(rawArgs: string[]): boolean {
+  let command: string | undefined;
+  let hookFlag = false;
+  let afterDoubleDash = false;
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i]!;
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg === "--hook") {
+      hookFlag = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-") && arg !== "-") {
+      if (arg.includes("=")) continue;
+      if (VALUE_FLAGS.has(arg)) {
+        i++;
+        continue;
+      }
+      if (/^-C.+/.test(arg)) continue;
+      continue;
+    }
+    if (command === undefined) command = arg;
+  }
+  return command === "context" && hookFlag;
+}
+
 function readStdinBounded(maxBytes = 64 * 1024): string | null {
   if (process.stdin.isTTY) return null;
   const chunks: Buffer[] = [];
@@ -130,10 +188,19 @@ function readStdinBounded(maxBytes = 64 * 1024): string | null {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function runHook(): void {
-  const rawArgs = process.argv.slice(2);
+function runHook(rawArgs: string[] = process.argv.slice(2)): void {
   let client = detectClientFromRawArgs(rawArgs);
   let db: ReturnType<typeof openReadOnlyMemoryDb> | undefined;
+  let budgetMs = 1500;
+  const rawBudget = process.env.PI_MEMORY_HOOK_TIMEOUT_MS;
+  if (rawBudget !== undefined && rawBudget.trim() !== "") {
+    const parsedBudget = Number(rawBudget);
+    if (Number.isFinite(parsedBudget) && parsedBudget >= 0) {
+      budgetMs = parsedBudget;
+    }
+  }
+  const deadline = Date.now() + budgetMs;
+  const remainingMs = (): number => deadline - Date.now();
   try {
     const { values } = parseArgs({
       allowPositionals: true,
@@ -159,6 +226,11 @@ function runHook(): void {
         return;
       }
       maxChars = parsed;
+    }
+
+    if (remainingMs() <= 0) {
+      emitHookSkip(client);
+      return;
     }
 
     let targetDir: string | null = null;
@@ -218,7 +290,19 @@ function runHook(): void {
       return;
     }
 
-    const location = resolveProjectLocation(targetDir, { timeoutMs: 800 });
+    const remainingForGit = remainingMs();
+    if (remainingForGit <= 0) {
+      emitHookSkip(client);
+      return;
+    }
+    const location = resolveProjectLocation(targetDir, {
+      timeoutMs: remainingForGit,
+    });
+    const remainingForDb = remainingMs();
+    if (remainingForDb <= 0) {
+      emitHookSkip(client);
+      return;
+    }
     if (!existsSync(location.dbPath)) {
       emitHookSkip(client);
       return;
@@ -227,8 +311,14 @@ function runHook(): void {
     // avoids SQLite creating -shm/-wal files just to serve this read-only hook.
     const openPath = existsSync(`${location.dbPath}-wal`)
       ? location.dbPath
-      : `file:${location.dbPath}?immutable=1`;
-    db = openReadOnlyMemoryDb(openPath, { busyTimeoutMs: 500 });
+      : `${pathToFileURL(location.dbPath).href}?immutable=1`;
+    db = openReadOnlyMemoryDb(openPath, {
+      busyTimeoutMs: Math.min(500, Math.max(0, remainingForDb)),
+    });
+    if (remainingMs() <= 0) {
+      emitHookSkip(client);
+      return;
+    }
     const versionRow = db.prepare("PRAGMA user_version").get() as
       | { user_version?: number }
       | undefined;
@@ -554,9 +644,9 @@ function main(): void {
 }
 
 const rawArgs = process.argv.slice(2);
-if (rawArgs.includes("--hook")) {
+if (isHookInvocation(rawArgs)) {
   try {
-    runHook();
+    runHook(rawArgs);
   } catch {
     emitHookSkip(detectClientFromRawArgs(rawArgs));
   }

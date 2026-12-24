@@ -58,6 +58,12 @@ function safeField(raw: string | null | undefined, maxChars?: number): string {
   return result.text ?? "";
 }
 
+function safeDate(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "unknown";
+  const match = /^\d{4}-\d{2}-\d{2}/.exec(raw);
+  return match ? match[0] : "unknown";
+}
+
 interface ClientCommands {
   resume: string;
   list: string;
@@ -244,7 +250,7 @@ export function buildL0PromptContext(
   const footer = "</project_memory>";
 
   const sessionLines = recentSessions.map((s) => {
-    const date = (s.started_at ?? s.ended_at ?? "").slice(0, 10) || "unknown";
+    const date = safeDate(s.started_at ?? s.ended_at);
     const sessionId = safeField(s.session_id) || "(unknown)";
     const branch = s.git_branch ? safeField(s.git_branch, 80) : "";
     const br = branch ? ` [${branch}]` : "";
@@ -256,7 +262,7 @@ export function buildL0PromptContext(
   });
 
   const noteLines = recentNotes.map((n) => {
-    const date = n.timestamp.slice(0, 10);
+    const date = safeDate(n.timestamp);
     const milestoneId = safeField(n.milestone_id) || "(unknown)";
     const sessionId = n.session_id ? safeField(n.session_id) : null;
     const entryId = n.entry_id ? safeField(n.entry_id) : null;

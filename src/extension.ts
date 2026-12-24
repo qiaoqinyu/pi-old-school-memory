@@ -750,7 +750,7 @@ export function registerMemoryExtension(
         const excludeSessionIds =
           location.dbPath === currentDbPath &&
           currentSessionId &&
-          !p.session_id
+          p.session_id === undefined
             ? [currentSessionId]
             : [];
         const result = buildResume(db, location, {
