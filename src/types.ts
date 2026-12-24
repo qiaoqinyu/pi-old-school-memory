@@ -123,6 +123,8 @@ export interface ParsedSessionFile {
   lastEntryHash: string | null;
   entries: ParsedSessionEntry[];
   milestones: ParsedMilestone[];
+  hasTrailingPartialLine?: boolean;
+  malformedInteriorLines?: number;
 }
 
 export interface GitCommitRecord {

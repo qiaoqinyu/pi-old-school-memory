@@ -1547,6 +1547,23 @@ function syncProjectMemoryOnDb(
                 candidate.gitBranch ?? location.gitBranch,
               )
             : parseCodexRolloutFile(candidate);
+        const malformedInterior = parsed.malformedInteriorLines ?? 0;
+        const trailingPartial = parsed.hasTrailingPartialLine === true;
+        if (
+          malformedInterior > 0 ||
+          (trailingPartial &&
+            (parsed.entryCount === 0 ||
+              (prev !== undefined && parsed.entryCount < prev.entryCount)))
+        ) {
+          summary.incomplete = true;
+          incompleteSources.add(source);
+          summary.skipped++;
+          local.length = 0;
+          process.stderr.write(
+            `pi-old-school-memory: incomplete ${candidate.source} transcript for ${candidate.sessionId}; preserving existing indexed rows\n`,
+          );
+          return;
+        }
         local.push({
           candidate,
           parsed,

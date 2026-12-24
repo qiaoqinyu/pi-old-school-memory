@@ -224,7 +224,12 @@ export function parseAgyTranscriptFile(
   candidate: DiscoveredExternalSession,
   branchGuess: string | null,
 ): ParsedSessionFile {
-  const { records, syncedByteOffset } = scanRawJsonlFile(candidate.filePath);
+  const {
+    records,
+    syncedByteOffset,
+    hasTrailingPartialLine,
+    malformedInteriorLines,
+  } = scanRawJsonlFile(candidate.filePath);
   const entries: ParsedSessionEntry[] = [];
   const milestones: ParsedMilestone[] = [];
   const seenEntryIds = new Set<string>();
@@ -401,6 +406,8 @@ export function parseAgyTranscriptFile(
     lastEntryHash: entries[entries.length - 1]?.lineHash ?? null,
     entries,
     milestones,
+    hasTrailingPartialLine,
+    malformedInteriorLines,
   };
 }
 

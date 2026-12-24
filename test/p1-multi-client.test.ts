@@ -1807,3 +1807,119 @@ test("Codex strips inline single-block templates and discovers a single-line rol
     1,
   );
 });
+
+test("mid-overwrite trailing partial Agy transcript preserves existing indexed rows on normal and force sync", (t) => {
+  const { root, agentDir, repo } = sandbox(t, "pi-mem-p1-partial-agy-");
+  const agyDir = join(root, "agy");
+  const summaries = openAgySummaryDb(agyDir);
+  insertAgySummary(summaries, {
+    conversationId: "partial-agy",
+    workspacePaths: [repo],
+    title: "Partial Agy",
+  });
+  const validLines = [
+    {
+      step_index: 1,
+      type: "USER_INPUT",
+      source: "USER_EXPLICIT",
+      content: "AGY_PARTIAL_ONE",
+      created_at: "2026-12-12T09:00:00Z",
+    },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      content: "AGY_PARTIAL_TWO",
+      created_at: "2026-12-12T09:01:00Z",
+    },
+  ];
+  const transcriptPath = writeAgyTranscript(agyDir, "partial-agy", validLines);
+  summaries.close();
+  const first = syncRepo(repo, agentDir, { agyDir });
+  const dbPath = first.location.dbPath;
+  const snapshot = () => {
+    const db = openMemoryDb(dbPath);
+    try {
+      return {
+        sessionCount: (
+          db
+            .prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id='agy:partial-agy'")
+            .get() as { n: number }
+        ).n,
+        entryCount: (
+          db
+            .prepare("SELECT entry_count FROM sessions WHERE session_id='agy:partial-agy'")
+            .get() as { entry_count: number }
+        ).entry_count,
+        entries: (
+          db
+            .prepare("SELECT COUNT(*) AS n FROM entries WHERE session_id='agy:partial-agy'")
+            .get() as { n: number }
+        ).n,
+        one: searchMemory(db, { query: "AGY_PARTIAL_ONE", scope: "dialogue" }).length,
+        two: searchMemory(db, { query: "AGY_PARTIAL_TWO", scope: "dialogue" }).length,
+      };
+    } finally {
+      db.close();
+    }
+  };
+  const baseline = {
+    sessionCount: 1,
+    entryCount: 2,
+    entries: 2,
+    one: 1,
+    two: 1,
+  };
+  assert.deepEqual(snapshot(), baseline);
+
+  // Normal sync on a mid-overwrite partial file preserves the old rows.
+  writeFileSync(transcriptPath, '{"type":');
+  const normalPartial = syncRepo(repo, agentDir, { agyDir });
+  assert.equal(normalPartial.stats.externalSources?.agy?.incomplete, true);
+  assert.equal(normalPartial.stats.externalSources?.agy?.indexed, 0);
+  assert.equal(normalPartial.stats.externalSources?.agy?.skipped, 1);
+  assert.deepEqual(snapshot(), baseline);
+
+  // Restoring the complete file re-syncs cleanly with no duplicates.
+  writeAgyTranscript(agyDir, "partial-agy", validLines);
+  const normalRestored = syncRepo(repo, agentDir, { agyDir });
+  assert.equal(normalRestored.stats.externalSources?.agy?.incomplete, false);
+  assert.equal(normalRestored.stats.externalSources?.agy?.indexed, 1);
+  assert.deepEqual(snapshot(), baseline);
+
+  // Force sync on the same partial overwrite also preserves old rows.
+  writeFileSync(transcriptPath, '{"type":');
+  const forcePartial = syncRepo(repo, agentDir, { agyDir, force: true });
+  assert.equal(forcePartial.stats.externalSources?.agy?.incomplete, true);
+  assert.equal(forcePartial.stats.externalSources?.agy?.indexed, 0);
+  assert.equal(forcePartial.stats.externalSources?.agy?.skipped, 1);
+  assert.deepEqual(snapshot(), baseline);
+
+  // Restoring and force re-syncing remains clean with one session and no duplicates.
+  writeAgyTranscript(agyDir, "partial-agy", validLines);
+  const forceRestored = syncRepo(repo, agentDir, { agyDir, force: true });
+  assert.equal(forceRestored.stats.externalSources?.agy?.incomplete, false);
+  assert.deepEqual(snapshot(), baseline);
+
+  // A normal append with a valid completed prefix plus trailing partial line indexes the prefix.
+  const appended =
+    [...validLines, {
+      step_index: 3,
+      type: "USER_INPUT",
+      source: "USER_EXPLICIT",
+      content: "AGY_PARTIAL_THREE",
+      created_at: "2026-12-12T09:02:00Z",
+    }]
+      .map((line) => JSON.stringify(line))
+      .join("\n") + '\n{"type":';
+  writeFileSync(transcriptPath, appended);
+  const appendSync = syncRepo(repo, agentDir, { agyDir });
+  assert.equal(appendSync.stats.externalSources?.agy?.incomplete, false);
+  assert.equal(appendSync.stats.externalSources?.agy?.indexed, 1);
+  const afterAppend = snapshot();
+  assert.equal(afterAppend.sessionCount, 1);
+  assert.equal(afterAppend.entryCount, 3);
+  assert.equal(afterAppend.entries, 3);
+  const db = openMemoryDb(dbPath);
+  t.after(() => db.close());
+  assert.equal(searchMemory(db, { query: "AGY_PARTIAL_THREE", scope: "dialogue" }).length, 1);
+});

@@ -282,7 +282,12 @@ function extractCodexSummaryText(summary: unknown): string {
 export function parseCodexRolloutFile(
   candidate: DiscoveredExternalSession,
 ): ParsedSessionFile {
-  const { records, syncedByteOffset } = scanRawJsonlFile(candidate.filePath);
+  const {
+    records,
+    syncedByteOffset,
+    hasTrailingPartialLine,
+    malformedInteriorLines,
+  } = scanRawJsonlFile(candidate.filePath);
   const entries: ParsedSessionEntry[] = [];
   const seenEntryIds = new Set<string>();
   let prevId: string | null = null;
@@ -508,6 +513,8 @@ export function parseCodexRolloutFile(
     lastEntryHash: entries[entries.length - 1]?.lineHash ?? null,
     entries,
     milestones: [],
+    hasTrailingPartialLine,
+    malformedInteriorLines,
   };
 }
 

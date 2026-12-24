@@ -11,10 +11,14 @@ export interface ScannedRawRecord {
 export function scanRawJsonlFile(filePath: string): {
   records: ScannedRawRecord[];
   syncedByteOffset: number;
+  hasTrailingPartialLine: boolean;
+  malformedInteriorLines: number;
 } {
   const buf = readFileSync(filePath);
   const records: ScannedRawRecord[] = [];
   let syncedByteOffset = 0;
+  let hasTrailingPartialLine = false;
+  let malformedInteriorLines = 0;
   let pos = 0;
   while (pos < buf.length) {
     const lineStart = pos;
@@ -33,6 +37,10 @@ export function scanRawJsonlFile(filePath: string): {
     try {
       rec = JSON.parse(trimmed);
     } catch {
+      const hasLaterContent =
+        buf.subarray(nextPos).toString("utf8").trim().length > 0;
+      if (hasLaterContent) malformedInteriorLines++;
+      else hasTrailingPartialLine = true;
       continue;
     }
     syncedByteOffset = nextPos;
@@ -43,7 +51,12 @@ export function scanRawJsonlFile(filePath: string): {
       lineHash: hashRawLine(trimmed),
     });
   }
-  return { records, syncedByteOffset };
+  return {
+    records,
+    syncedByteOffset,
+    hasTrailingPartialLine,
+    malformedInteriorLines,
+  };
 }
 
 export function readHeadLines(
